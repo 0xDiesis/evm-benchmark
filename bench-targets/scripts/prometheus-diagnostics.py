@@ -13,7 +13,28 @@ from pathlib import Path
 from typing import Any
 
 
+BOTTLENECK_COUNTERS: dict[str, tuple[str, str]] = {
+    "selected_fsyncs": ("Selected fsyncs", "reth_diesis_selected_fsyncs_total"),
+    "horizon_flow_backlog_hold_engagements": (
+        "Horizon backlog hold engagements", "reth_diesis_horizon_flow_backlog_hold_engagements_total"
+    ),
+    "payload_body_verifications": ("Payload body verifications", "reth_diesis_payload_body_verifications_total"),
+    "selected_object_read_cache_hits": ("Selected object cache hits", "reth_diesis_selected_object_read_cache_hits_total"),
+    "selected_object_read_cache_misses": ("Selected object cache misses", "reth_diesis_selected_object_read_cache_misses_total"),
+    "sparse_carry_hits": ("Sparse MPT carry hits", "reth_diesis_pipeline_sparse_carry_hits_total"),
+    "sparse_carry_misses": ("Sparse MPT carry misses", "reth_diesis_pipeline_sparse_carry_misses_total"),
+    "sparse_carry_promotions": ("Sparse MPT carry promotions", "reth_diesis_pipeline_sparse_carry_promotions_total"),
+    "sparse_carry_root_mismatches": (
+        "Sparse MPT root mismatches", "reth_diesis_pipeline_sparse_carry_root_mismatches_total"
+    ),
+    "sparse_carry_trie_update_mismatches": (
+        "Sparse MPT trie update mismatches", "reth_diesis_pipeline_sparse_carry_trie_update_mismatches_total"
+    ),
+}
+
+
 COUNTERS: dict[str, str] = {
+    **{name: f"sum({metric})" for name, (_, metric) in BOTTLENECK_COUNTERS.items()},
     "dag_inbound_dropped_full": "sum(reth_diesis_dag_inbound_dropped_full_total)",
     "dag_inbound_burst_drained": "sum(reth_diesis_dag_inbound_burst_drained_total)",
     "dag_peer_events_dropped_full": "sum(reth_diesis_dag_peer_events_dropped_full_total)",
@@ -122,7 +143,13 @@ COUNTERS: dict[str, str] = {
     "pending_vertices_dropped_stale": "sum(reth_diesis_consensus_pending_vertices_dropped_stale_total)",
 }
 
+SELECTED_OWNER_HOLD = 'lock="selected_owner",site=~".*horizon_producer_service[.]rs:[0-9]+"'
+
 SERIES_COUNTERS: dict[str, str] = {
+    "selected_fsyncs_by_site": "sum by (site) (reth_diesis_selected_fsyncs_total)",
+    "horizon_block_cuts_by_stage_and_cause": "sum by (stage,cause) (reth_diesis_horizon_block_cuts_total)",
+    "selected_owner_hold_ms_sum_by_site": f"sum by (site) (reth_diesis_lock_hold_ms_sum{{{SELECTED_OWNER_HOLD}}})",
+    "selected_owner_hold_ms_count_by_site": f"sum by (site) (reth_diesis_lock_hold_ms_count{{{SELECTED_OWNER_HOLD}}})",
     "decode_failed_by_msg_id": (
         "sum by (msg_id) (reth_diesis_consensus_decode_failed_total)"
     ),
@@ -230,10 +257,42 @@ HISTOGRAMS: dict[str, str] = {
     "fec_repair_shreds_used": "reth_diesis_fec_repair_shreds_used",
 }
 
+# Add selectors after the Prometheus histogram suffix, so both queries retain the same labels.
+BOTTLENECK_HISTOGRAMS: dict[str, tuple[str, str, str]] = {
+    "selected_owner_lock_hold_ms": (
+        "Selected owner lock hold (ms)", "reth_diesis_lock_hold_ms", 'lock="selected_owner"'
+    ),
+    **{
+        f"mpt_publish_child_{phase}_ms": (
+            f"MPT publish {phase.replace('_', ' ')} (ms)",
+            "reth_diesis_mpt_publish_child_phase_ms",
+            f'phase="{phase}"',
+        )
+        for phase in ("persistence_and_readback", "forkchoice_and_effects", "direct_insert", "writer_completion")
+    },
+    "mpt_certify_quorum_wait_ms": (
+        "MPT certify quorum wait (ms)", "reth_diesis_mpt_certify_phase_ms", 'phase="quorum_wait"'
+    ),
+    "save_blocks_batch_size": (
+        "Reth save blocks batch size (blocks)", "reth_consensus_engine_persistence_save_blocks_batch_size", ""
+    ),
+    "save_blocks_duration_seconds": (
+        "Reth save blocks duration (s)", "reth_consensus_engine_persistence_save_blocks_duration_seconds", ""
+    ),
+    "sparse_carry_state_root_ms": (
+        "Private MPT state root (ms)", "reth_diesis_pipeline_sparse_carry_state_root_ms", ""
+    ),
+}
+
 HISTOGRAM_QUERIES: dict[str, str] = {}
-for name, metric in HISTOGRAMS.items():
-    HISTOGRAM_QUERIES[f"{name}_sum"] = f"sum({metric}_sum)"
-    HISTOGRAM_QUERIES[f"{name}_count"] = f"sum({metric}_count)"
+for name, metric, labels in (
+    *((name, metric, "") for name, metric in HISTOGRAMS.items()),
+    *((name, metric, labels) for name, (_, metric, labels) in BOTTLENECK_HISTOGRAMS.items()),
+):
+    selector = f"{{{labels}}}" if labels else ""
+    for suffix in ("sum", "count"):
+        HISTOGRAM_QUERIES[f"{name}_{suffix}"] = f"sum({metric}_{suffix}{selector})"
+
 
 ALL_QUERIES = {**COUNTERS, **GAUGES, **HISTOGRAM_QUERIES}
 
@@ -321,7 +380,7 @@ def snapshot(args: argparse.Namespace) -> int:
         "counters": sorted(COUNTERS),
         "series_counters": sorted(SERIES_COUNTERS),
         "gauges": sorted(GAUGES),
-        "histograms": sorted(HISTOGRAMS),
+        "histograms": sorted(HISTOGRAMS.keys() | BOTTLENECK_HISTOGRAMS.keys()),
         "values": values,
         "series_values": series_values,
         "errors": errors,
@@ -370,7 +429,7 @@ def compute_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, An
             before_series.get(name, []), after_series.get(name, [])
         )
 
-    for name in HISTOGRAMS:
+    for name in (*HISTOGRAMS, *BOTTLENECK_HISTOGRAMS):
         sum_start = numeric(before_values.get(f"{name}_sum"))
         sum_end = numeric(after_values.get(f"{name}_sum"))
         count_start = numeric(before_values.get(f"{name}_count"))
@@ -582,6 +641,11 @@ def print_summary(args: argparse.Namespace) -> int:
         ("Avg finalize ms", histograms.get("pipeline_finalize_total_ms", {}).get("avg")),
         ("Avg publication ms", histograms.get("pipeline_publication_total_ms", {}).get("avg")),
     ]
+    important.extend(
+        (label, counters.get(name, {}).get("delta"))
+        for name, (label, _) in BOTTLENECK_COUNTERS.items()
+        if name in counters
+    )
     for label, value in important:
         if value is None:
             display = "n/a"
@@ -592,14 +656,16 @@ def print_summary(args: argparse.Namespace) -> int:
         print(f"  {label}: {display}")
 
     series = data.get("series_counters", {})
-    for series_name, label in [
-        ("quic_send_failed_by_op_msg", "Top QUIC send failure labels"),
-        ("decode_failed_by_msg_id", "Top decode failure labels"),
+    for series_name, label, limit in [
+        ("quic_send_failed_by_op_msg", "Top QUIC send failure labels", 3),
+        ("decode_failed_by_msg_id", "Top decode failure labels", 3),
+        ("selected_fsyncs_by_site", "Selected fsyncs by site", None),
+        ("horizon_block_cuts_by_stage_and_cause", "Horizon block cuts by stage and cause", None),
     ]:
         rows = [
             row for row in series.get(series_name, [])
             if float(row.get("delta") or 0.0) > 0.0
-        ][:3]
+        ][:limit]
         if not rows:
             continue
         formatted = []
@@ -607,7 +673,31 @@ def print_summary(args: argparse.Namespace) -> int:
             labels = ",".join(f"{key}={value}" for key, value in sorted(row["labels"].items()))
             formatted.append(f"{labels}:{int(round(row['delta']))}")
         print(f"  {label}: {'; '.join(formatted)}")
+    for name, (label, _, _) in BOTTLENECK_HISTOGRAMS.items():
+        histogram = histograms.get(name, {})
+        if histogram.get("avg") is not None:
+            print_distribution(label, histogram["sum_delta"], histogram["count_delta"])
+
+    hold_totals = {
+        row["labels"]["site"]: row["delta"]
+        for row in series.get("selected_owner_hold_ms_sum_by_site", [])
+    }
+    for row in series.get("selected_owner_hold_ms_count_by_site", []):
+        site = row["labels"]["site"]
+        if row["delta"] > 0 and site in hold_totals:
+            # Keep all file sites so a source line change does not hide future samples.
+            line = site.rsplit(":", 1)[-1]
+            operation = {
+                "627": " (producer plan append)",
+                "930": " (finalized receipt)",
+                "1205": " (retirement)",
+            }.get(line, "")
+            print_distribution(f"Selected owner {site}{operation} (ms)", hold_totals[site], row["delta"])
     return 0
+
+
+def print_distribution(label: str, total: float, count: float) -> None:
+    print(f"  {label}: {total / count:.3f} avg, {total:.3f} total, {count:.0f} samples")
 
 
 def main() -> int:
