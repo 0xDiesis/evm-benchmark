@@ -89,18 +89,27 @@ def parse_receipts(raw):
 
 
 def fetch_receipts(numbers, errors, workers=8):
-    """Receipts for the given blocks from node 1, read after the drain so the window carries no
-    extra RPC load. A block whose receipts cannot be read leaves its hashes status-unknown."""
+    """Receipts for the given blocks, spread across FOLLOWER_URLS (when configured) or all
+    RPC_URLS, read after the drain so the window carries no extra RPC load. A block whose
+    receipts cannot be read leaves its hashes status-unknown."""
     from concurrent.futures import ThreadPoolExecutor
+
+    urls = FOLLOWER_URLS or RPC_URLS
 
     def one(n):
         delay = 0.05
         for attempt in range(10):
+            url = urls[(n + attempt) % len(urls)]
             try:
-                return parse_receipts(rpc(RPC_URLS[0], "eth_getBlockReceipts", [hex(n)], 30))
+                raw = rpc(url, "eth_getBlockReceipts", [hex(n)], 30)
+                if raw is None and attempt < 9:
+                    time.sleep(delay)
+                    delay = min(delay * 2, 2.0)
+                    continue
+                return parse_receipts(raw)
             except Exception as error:
-                # The node refuses reads past its concurrency limit (-32005); back off and retry.
-                if "limit exceeded" in str(error) and attempt < 9:
+                # The node refuses reads past its concurrency limit (-32005); back off and rotate.
+                if ("limit exceeded" in str(error) or len(urls) > 1) and attempt < 9:
                     time.sleep(delay)
                     delay = min(delay * 2, 2.0)
                     continue
@@ -267,12 +276,27 @@ class Observer:
 
     def blocks_loop(self):
         last = int(rpc(RPC_URLS[0], "eth_blockNumber"), 16)
+        poll_idx = 0
         while not self.stop.is_set():
             try:
-                head = int(rpc(RPC_URLS[0], "eth_blockNumber"), 16)
+                head_url = RPC_URLS[poll_idx % len(RPC_URLS)]
+                poll_idx += 1
+                head = int(rpc(head_url, "eth_blockNumber"), 16)
                 seen = time.time()
                 for number in range(last + 1, head + 1):
-                    block = rpc(RPC_URLS[0], "eth_getBlockByNumber", [hex(number), False], 10)
+                    block = None
+                    start_i = number % len(RPC_URLS)
+                    for offset in range(len(RPC_URLS)):
+                        url = RPC_URLS[(start_i + offset) % len(RPC_URLS)]
+                        try:
+                            candidate = rpc(url, "eth_getBlockByNumber", [hex(number), False], 10)
+                            if candidate is not None:
+                                block = candidate
+                                break
+                        except Exception:
+                            continue
+                    if block is None:
+                        break
                     with self.lock:
                         self.blocks.setdefault(number, {}).update(seen=seen, hashes=block["transactions"])
                     last = number
@@ -738,7 +762,14 @@ def watch(a):
             pending = [n for n, b in obs.blocks.items() if n <= end_height and "finalized" not in b]
         pool = None
         try:
-            pool = gauge(scrape(METRICS_URLS[0]), "reth_transaction_pool_pending_pool_transactions")
+            vals = []
+            for murl in METRICS_URLS:
+                try:
+                    vals.append(gauge(scrape(murl), "reth_transaction_pool_pending_pool_transactions"))
+                except Exception:
+                    continue
+            if vals:
+                pool = max(vals)
         except Exception:
             pass
         if not pending and pool == 0:

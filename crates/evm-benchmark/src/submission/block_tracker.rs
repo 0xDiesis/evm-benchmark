@@ -15,6 +15,7 @@ use url::Url;
 pub struct BlockTracker {
     ws_url: Url,
     http_rpc_url: Url,
+    http_rpc_urls: Vec<Url>,
     tracker: Arc<LatencyTracker>,
     finality_confirmations: u32,
 }
@@ -33,9 +34,27 @@ impl BlockTracker {
         tracker: Arc<LatencyTracker>,
         finality_confirmations: u32,
     ) -> Self {
+        let http_rpc_urls = vec![http_rpc_url.clone()];
+        Self::with_finality_urls(ws_url, http_rpc_url, http_rpc_urls, tracker, finality_confirmations)
+    }
+
+    /// Create a block tracker that distributes HTTP block/receipt reads across `http_rpc_urls`.
+    pub fn with_finality_urls(
+        ws_url: Url,
+        http_rpc_url: Url,
+        http_rpc_urls: Vec<Url>,
+        tracker: Arc<LatencyTracker>,
+        finality_confirmations: u32,
+    ) -> Self {
+        let http_rpc_urls = if http_rpc_urls.is_empty() {
+            vec![http_rpc_url.clone()]
+        } else {
+            http_rpc_urls
+        };
         BlockTracker {
             ws_url,
             http_rpc_url,
+            http_rpc_urls,
             tracker,
             finality_confirmations,
         }
@@ -127,7 +146,7 @@ impl BlockTracker {
             let _ = tx.send(());
         }
 
-        let http_url: Url = self.http_rpc_url.clone();
+        let http_urls = self.http_rpc_urls.clone();
         let http_client = reqwest::Client::builder()
             .pool_max_idle_per_host(16)
             .build()
@@ -158,9 +177,9 @@ impl BlockTracker {
                         let arrival = Instant::now();
                         // Fetch synchronously — eth_getBlockReceipts is fast and
                         // keeping the WS loop in sync prevents stall detection issues.
-                        Self::fetch_and_track_block(
+                        Self::fetch_and_track_block_across(
                             &http_client,
-                            &http_url,
+                            &http_urls,
                             block_num,
                             &tracker,
                             arrival,
@@ -193,6 +212,7 @@ impl BlockTracker {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn fetch_and_track_block(
         http_client: &reqwest::Client,
         http_url: &Url,
@@ -201,52 +221,78 @@ impl BlockTracker {
         arrival: Instant,
         finality_confirmations: u32,
     ) {
+        let urls = [http_url.clone()];
+        Self::fetch_and_track_block_across(
+            http_client,
+            &urls,
+            block_num,
+            tracker,
+            arrival,
+            finality_confirmations,
+        )
+        .await;
+    }
+
+    async fn fetch_and_track_block_across(
+        http_client: &reqwest::Client,
+        http_urls: &[Url],
+        block_num: u64,
+        tracker: &Arc<LatencyTracker>,
+        arrival: Instant,
+        finality_confirmations: u32,
+    ) {
         // Finality-stress mode: defer confirmations to receipt polling logic
         // so we can apply required confirmation depth checks consistently.
         let finality_depth = finality_confirmations as u64;
-        if finality_depth > 0 {
+        if finality_depth > 0 || http_urls.is_empty() {
             return;
         }
 
         // Use eth_getBlockReceipts for efficiency: one call returns all tx hashes
         // without needing to fetch the full block body or individual receipts.
+        // Rotate across configured endpoints by block number so a single validator
+        // does not absorb all receipt-serialization traffic.
         let receipts_payload = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "eth_getBlockReceipts",
             "params": [format!("0x{:x}", block_num)],
             "id": 1
         });
+        let start = (block_num as usize) % http_urls.len();
 
-        if let Ok(resp) = http_client
-            .post(http_url.clone())
-            .json(&receipts_payload)
-            .send()
-            .await
-            && let Ok(body) = resp.json::<serde_json::Value>().await
-            && let Some(receipts) = body.get("result").and_then(|r| r.as_array())
-        {
-            for receipt in receipts {
-                if let Some(hash_str) = receipt.get("transactionHash").and_then(|h| h.as_str())
-                    && let Ok(hash) = hash_str.parse()
-                {
-                    let gas_used = receipt
-                        .get("gasUsed")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_hex_u64);
-                    let status_success = receipt
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_hex_u64)
-                        .map(|status| status != 0);
-                    tracker.on_block_inclusion_with_receipt(
-                        hash,
-                        arrival,
-                        gas_used,
-                        status_success,
-                    );
+        for offset in 0..http_urls.len() {
+            let http_url = &http_urls[(start + offset) % http_urls.len()];
+            if let Ok(resp) = http_client
+                .post(http_url.clone())
+                .json(&receipts_payload)
+                .send()
+                .await
+                && let Ok(body) = resp.json::<serde_json::Value>().await
+                && let Some(receipts) = body.get("result").and_then(|r| r.as_array())
+            {
+                for receipt in receipts {
+                    if let Some(hash_str) = receipt.get("transactionHash").and_then(|h| h.as_str())
+                        && let Ok(hash) = hash_str.parse()
+                    {
+                        let gas_used = receipt
+                            .get("gasUsed")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_hex_u64);
+                        let status_success = receipt
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_hex_u64)
+                            .map(|status| status != 0);
+                        tracker.on_block_inclusion_with_receipt(
+                            hash,
+                            arrival,
+                            gas_used,
+                            status_success,
+                        );
+                    }
                 }
+                return; // eth_getBlockReceipts succeeded
             }
-            return; // eth_getBlockReceipts succeeded
         }
 
         // Fallback: fetch block body with tx hashes if eth_getBlockReceipts fails
@@ -257,23 +303,27 @@ impl BlockTracker {
             "id": 1
         });
 
-        if let Ok(resp) = http_client
-            .post(http_url.clone())
-            .json(&block_payload)
-            .send()
-            .await
-            && let Ok(body) = resp.json::<serde_json::Value>().await
-            && let Some(txs) = body
-                .get("result")
-                .and_then(|b| b.get("transactions"))
-                .and_then(|t| t.as_array())
-        {
-            for tx in txs {
-                if let Some(hash_str) = tx.as_str()
-                    && let Ok(hash) = hash_str.parse()
-                {
-                    tracker.on_block_inclusion(hash, arrival);
+        for offset in 0..http_urls.len() {
+            let http_url = &http_urls[(start + offset) % http_urls.len()];
+            if let Ok(resp) = http_client
+                .post(http_url.clone())
+                .json(&block_payload)
+                .send()
+                .await
+                && let Ok(body) = resp.json::<serde_json::Value>().await
+                && let Some(txs) = body
+                    .get("result")
+                    .and_then(|b| b.get("transactions"))
+                    .and_then(|t| t.as_array())
+            {
+                for tx in txs {
+                    if let Some(hash_str) = tx.as_str()
+                        && let Ok(hash) = hash_str.parse()
+                    {
+                        tracker.on_block_inclusion(hash, arrival);
+                    }
                 }
+                return;
             }
         }
     }
@@ -305,7 +355,7 @@ impl BlockTracker {
         poll_interval: Duration,
     ) -> Result<()> {
         let client = reqwest::Client::new();
-        let http_url = self.http_rpc_url.clone();
+        let http_urls = self.http_rpc_urls.clone();
         let deadline = Instant::now() + timeout;
 
         // Start from current block to avoid reprocessing history
@@ -329,12 +379,14 @@ impl BlockTracker {
                     .into_iter()
                     .map(|block_num| {
                         let c = client.clone();
-                        let u = http_url.clone();
+                        let urls = http_urls.clone();
                         let t = self.tracker.clone();
                         let arrival = Instant::now();
                         async move {
-                            Self::fetch_and_track_block(&c, &u, block_num, &t, arrival, finality)
-                                .await;
+                            Self::fetch_and_track_block_across(
+                                &c, &urls, block_num, &t, arrival, finality,
+                            )
+                            .await;
                         }
                     })
                     .collect();
@@ -1171,6 +1223,75 @@ Sec-WebSocket-Accept: {accept_key}\r\n\r\n"
 
         assert_eq!(tracker.pending_count(), 0);
         assert_eq!(tracker.confirmed_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_and_track_block_across_rotates_and_falls_back() {
+        let server_a = MockServer::start().await;
+        let server_b = MockServer::start().await;
+        let hash_even = B256::with_last_byte(0x10);
+        let hash_odd = B256::with_last_byte(0x11);
+
+        // Block 2 (2 % 2 == 0) routes to server_a; server_a serves it directly.
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({
+                "method": "eth_getBlockReceipts",
+                "params": ["0x2"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": [{"transactionHash": format!("{hash_even:#x}"), "status": "0x1", "gasUsed": "0x5208"}]
+            })))
+            .expect(1)
+            .mount(&server_a)
+            .await;
+
+        // Block 3 (3 % 2 == 1) tries server_b first; server_b returns null (lagging),
+        // so it falls back to server_a.
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({
+                "method": "eth_getBlockReceipts",
+                "params": ["0x3"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": null
+            })))
+            .expect(1)
+            .mount(&server_b)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({
+                "method": "eth_getBlockReceipts",
+                "params": ["0x3"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": [{"transactionHash": format!("{hash_odd:#x}"), "status": "0x1", "gasUsed": "0x5208"}]
+            })))
+            .expect(1)
+            .mount(&server_a)
+            .await;
+
+        let tracker = Arc::new(LatencyTracker::new());
+        record_pending_hash(&tracker, hash_even);
+        record_pending_hash(&tracker, hash_odd);
+
+        let urls = vec![
+            Url::parse(&server_a.uri()).unwrap(),
+            Url::parse(&server_b.uri()).unwrap(),
+        ];
+        let client = reqwest::Client::new();
+        BlockTracker::fetch_and_track_block_across(&client, &urls, 2, &tracker, Instant::now(), 0)
+            .await;
+        BlockTracker::fetch_and_track_block_across(&client, &urls, 3, &tracker, Instant::now(), 0)
+            .await;
+
+        assert_eq!(tracker.pending_count(), 0);
+        assert_eq!(tracker.confirmed_count(), 2);
     }
 }
 #[cfg(test)]

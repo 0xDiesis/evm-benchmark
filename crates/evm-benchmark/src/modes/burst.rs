@@ -86,7 +86,30 @@ pub(crate) async fn poll_pending_receipts(
     finality_confirmations: u32,
     receipt_concurrency: u32,
 ) {
+    let urls = [rpc_url.to_string()];
+    poll_pending_receipts_across(
+        client,
+        &urls,
+        tracker,
+        finality_confirmations,
+        receipt_concurrency,
+    )
+    .await;
+}
+
+/// Poll `eth_getTransactionReceipt` across multiple RPC endpoints round-robin.
+pub(crate) async fn poll_pending_receipts_across(
+    client: &reqwest::Client,
+    rpc_urls: &[String],
+    tracker: &LatencyTracker,
+    finality_confirmations: u32,
+    receipt_concurrency: u32,
+) {
     use futures::stream::{self, StreamExt};
+
+    if rpc_urls.is_empty() {
+        return;
+    }
 
     let hashes: Vec<alloy_primitives::B256> = tracker.pending_hashes();
     if hashes.is_empty() {
@@ -102,25 +125,29 @@ pub(crate) async fn poll_pending_receipts(
             "params": [],
             "id": 1
         });
-        match client.post(rpc_url).json(&payload).send().await {
-            Ok(resp) => match resp.json::<serde_json::Value>().await {
-                Ok(body) => body
+        let mut best = 0u64;
+        for url in rpc_urls {
+            if let Ok(resp) = client.post(url).json(&payload).send().await
+                && let Ok(body) = resp.json::<serde_json::Value>().await
+                && let Some(height) = body
                     .get("result")
                     .and_then(|v| v.as_str())
                     .and_then(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
-                    .unwrap_or(0),
-                Err(_) => 0,
-            },
-            Err(_) => 0,
+            {
+                best = best.max(height);
+                break;
+            }
         }
+        best
     } else {
         0
     };
 
-    stream::iter(hashes)
-        .for_each_concurrent(receipt_concurrency.max(1) as usize, |hash| {
+    let url_count = rpc_urls.len();
+    stream::iter(hashes.into_iter().enumerate())
+        .for_each_concurrent(receipt_concurrency.max(1) as usize, |(idx, hash)| {
             let client = client.clone();
-            let rpc_url = rpc_url.to_string();
+            let rpc_url = rpc_urls[idx % url_count].clone();
             let tracker = tracker.clone();
             async move {
                 let payload = serde_json::json!({
@@ -274,10 +301,43 @@ pub(crate) async fn poll_new_block_inclusions(
     finality_confirmations: u32,
     deadline: Instant,
 ) {
-    if Instant::now() >= deadline {
+    let urls = [rpc_url.to_string()];
+    poll_new_block_inclusions_across(
+        client,
+        &urls,
+        tracker,
+        last_scanned_block,
+        scan_floor_block,
+        finality_confirmations,
+        deadline,
+    )
+    .await;
+}
+
+/// Scan newly produced blocks for pending benchmark tx hashes, distributing block reads
+/// round-robin across `rpc_urls` with fallback so a single validator is not saturated.
+pub(crate) async fn poll_new_block_inclusions_across(
+    client: &reqwest::Client,
+    rpc_urls: &[String],
+    tracker: &LatencyTracker,
+    last_scanned_block: &mut u64,
+    scan_floor_block: u64,
+    finality_confirmations: u32,
+    deadline: Instant,
+) {
+    if Instant::now() >= deadline || rpc_urls.is_empty() {
         return;
     }
-    let Some(latest_block) = rpc_latest_block_number(client, rpc_url).await else {
+    let start_idx = (*last_scanned_block as usize) % rpc_urls.len();
+    let mut latest_block = None;
+    for offset in 0..rpc_urls.len() {
+        let url = &rpc_urls[(start_idx + offset) % rpc_urls.len()];
+        if let Some(height) = rpc_latest_block_number(client, url).await {
+            latest_block = Some(height);
+            break;
+        }
+    }
+    let Some(latest_block) = latest_block else {
         return;
     };
     let scan_to = latest_block.saturating_sub(finality_confirmations as u64);
@@ -296,7 +356,16 @@ pub(crate) async fn poll_new_block_inclusions(
         if Instant::now() >= deadline {
             break;
         }
-        let Some(block_txs) = fetch_block_transactions(client, rpc_url, block_num).await else {
+        let block_start = (block_num as usize) % rpc_urls.len();
+        let mut block_txs = None;
+        for offset in 0..rpc_urls.len() {
+            let url = &rpc_urls[(block_start + offset) % rpc_urls.len()];
+            if let Some(txs) = fetch_block_transactions(client, url, block_num).await {
+                block_txs = Some(txs);
+                break;
+            }
+        }
+        let Some(block_txs) = block_txs else {
             break;
         };
         let arrival = Instant::now();

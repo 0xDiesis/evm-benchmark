@@ -128,15 +128,40 @@ fn log_analysis_result(quiet: bool, analysis_ascii: Result<String>) {
     }
 }
 
+fn read_rpc_urls(config: &Config) -> Vec<url::Url> {
+    if let Ok(raw) = std::env::var("BENCH_READ_RPC") {
+        let parsed: Vec<url::Url> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| url::Url::parse(s).ok())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if config.rpc_urls.is_empty() {
+        vec![config.rpc.clone()]
+    } else {
+        config.rpc_urls.clone()
+    }
+}
+
 async fn run_block_tracker_task(
     ws_url: url::Url,
     rpc_url: url::Url,
+    rpc_urls: Vec<url::Url>,
     tracker: Arc<LatencyTracker>,
     finality_confirmations: u32,
     tracker_run_duration: Duration,
 ) {
-    let block_tracker =
-        BlockTracker::with_finality(ws_url, rpc_url, tracker, finality_confirmations);
+    let block_tracker = BlockTracker::with_finality_urls(
+        ws_url,
+        rpc_url,
+        rpc_urls,
+        tracker,
+        finality_confirmations,
+    );
     let _ = block_tracker.run(tracker_run_duration).await;
 }
 
@@ -297,20 +322,23 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
 
     // Spawn block tracker. Kept alive through the post-run confirmation wait —
     // do NOT abort it until after the wait loop.
+    let read_urls = read_rpc_urls(config);
+    let read_url_strings: Vec<String> = read_urls.iter().map(|u| u.as_str().to_string()).collect();
     let max_wait = super::confirmation_wait_duration(30);
     let mut last_scanned_block =
-        super::burst::rpc_latest_block_number(&client, config.rpc.as_str())
+        super::burst::rpc_latest_block_number(&client, read_url_strings[0].as_str())
             .await
             .unwrap_or(0);
     let scan_floor_block = last_scanned_block.saturating_add(1);
     let tracker_run_duration = max_wait + Duration::from_secs(config.duration_secs);
     let tracker_clone = tracker.clone();
     let ws_url = config.ws.clone();
-    let rpc_url = config.rpc.clone();
+    let rpc_url = read_urls[0].clone();
     let finality_confirmations = config.finality_confirmations;
     let tracker_handle = tokio::spawn(run_block_tracker_task(
         ws_url,
         rpc_url,
+        read_urls.clone(),
         tracker_clone,
         finality_confirmations,
         tracker_run_duration,
@@ -389,9 +417,9 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     let confirm_deadline = confirm_start + max_wait;
     while confirm_start.elapsed() < max_wait && tracker.pending_count() > 0 {
         metrics.set_pending_transactions(tracker.pending_count() as i64);
-        super::burst::poll_new_block_inclusions(
+        super::burst::poll_new_block_inclusions_across(
             &client,
-            config.rpc.as_str(),
+            &read_url_strings,
             &tracker,
             &mut last_scanned_block,
             scan_floor_block,
@@ -400,9 +428,9 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         )
         .await;
         if super::burst::should_poll_receipts(tracker.pending_count()) {
-            super::burst::poll_pending_receipts(
+            super::burst::poll_pending_receipts_across(
                 &client,
-                config.rpc.as_str(),
+                &read_url_strings,
                 &tracker,
                 config.finality_confirmations,
                 config.receipt_concurrency,
@@ -412,9 +440,9 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         let pending_sleep_ms = u64::from(tracker.pending_count() > 0) * 25;
         tokio::time::sleep(Duration::from_millis(pending_sleep_ms)).await;
     }
-    super::burst::poll_new_block_inclusions(
+    super::burst::poll_new_block_inclusions_across(
         &client,
-        config.rpc.as_str(),
+        &read_url_strings,
         &tracker,
         &mut last_scanned_block,
         scan_floor_block,
@@ -1248,9 +1276,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_block_tracker_task_returns_after_ws_failure() {
+        let http_url = url::Url::parse("http://127.0.0.1:1").unwrap();
         run_block_tracker_task(
             url::Url::parse("ws://127.0.0.1:1").unwrap(),
-            url::Url::parse("http://127.0.0.1:1").unwrap(),
+            http_url.clone(),
+            vec![http_url],
             Arc::new(LatencyTracker::new()),
             0,
             Duration::from_millis(1),

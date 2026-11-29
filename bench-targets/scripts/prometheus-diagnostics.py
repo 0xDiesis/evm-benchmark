@@ -15,20 +15,41 @@ from typing import Any
 
 BOTTLENECK_COUNTERS: dict[str, tuple[str, str]] = {
     "selected_fsyncs": ("Selected fsyncs", "reth_diesis_selected_fsyncs_total"),
+    "selected_fsync_wall_us": (
+        "Selected fsync wall time (us)", "reth_diesis_selected_fsync_wall_us_total"
+    ),
+    "selected_group_commit_avoided_syncs": (
+        "Selected group-commit avoided syncs", "reth_diesis_selected_group_commit_avoided_syncs_total"
+    ),
     "horizon_flow_backlog_hold_engagements": (
         "Horizon backlog hold engagements", "reth_diesis_horizon_flow_backlog_hold_engagements_total"
+    ),
+    "horizon_flow_held_proposals": (
+        "Horizon flow held proposals", "reth_diesis_horizon_flow_held_proposals_total"
     ),
     "payload_body_verifications": ("Payload body verifications", "reth_diesis_payload_body_verifications_total"),
     "selected_object_read_cache_hits": ("Selected object cache hits", "reth_diesis_selected_object_read_cache_hits_total"),
     "selected_object_read_cache_misses": ("Selected object cache misses", "reth_diesis_selected_object_read_cache_misses_total"),
     "sparse_carry_hits": ("Sparse MPT carry hits", "reth_diesis_pipeline_sparse_carry_hits_total"),
     "sparse_carry_misses": ("Sparse MPT carry misses", "reth_diesis_pipeline_sparse_carry_misses_total"),
+    "sparse_carry_direct_hits": (
+        "Sparse MPT carry direct hits", "reth_diesis_pipeline_sparse_carry_direct_hit_total"
+    ),
+    "sparse_carry_fallback_misses": (
+        "Sparse MPT carry fallback misses", "reth_diesis_pipeline_sparse_carry_fallback_miss_total"
+    ),
     "sparse_carry_promotions": ("Sparse MPT carry promotions", "reth_diesis_pipeline_sparse_carry_promotions_total"),
     "sparse_carry_root_mismatches": (
         "Sparse MPT root mismatches", "reth_diesis_pipeline_sparse_carry_root_mismatches_total"
     ),
     "sparse_carry_trie_update_mismatches": (
         "Sparse MPT trie update mismatches", "reth_diesis_pipeline_sparse_carry_trie_update_mismatches_total"
+    ),
+    "exchange_index_delta_commits": (
+        "Exchange index delta commits", "reth_diesis_exchange_index_delta_commits_total"
+    ),
+    "exchange_index_delta_fallbacks": (
+        "Exchange index delta fallbacks", "reth_diesis_exchange_index_delta_fallbacks_total"
     ),
 }
 
@@ -147,6 +168,18 @@ SELECTED_OWNER_HOLD = 'lock="selected_owner",site=~".*horizon_producer_service[.
 
 SERIES_COUNTERS: dict[str, str] = {
     "selected_fsyncs_by_site": "sum by (site) (reth_diesis_selected_fsyncs_total)",
+    "selected_fsync_us_by_site_owner": "sum by (site,owner_held) (reth_diesis_selected_fsync_us_total)",
+    "selected_fsync_wall_us_by_owner": "sum by (owner_held) (reth_diesis_selected_fsync_wall_us_total)",
+    "selected_object_commit_bytes_by_kind": "sum by (kind) (reth_diesis_selected_object_commit_bytes_total)",
+    "selected_object_member_bytes_by_kind": "sum by (kind) (reth_diesis_selected_object_member_bytes_total)",
+    "selected_object_member_commits_by_kind": "sum by (kind) (reth_diesis_selected_object_member_commits_total)",
+    "horizon_flow_held_ms_by_reason": "sum by (reason) (reth_diesis_horizon_flow_held_ms_total)",
+    "sparse_carry_fallback_by_reason": "sum by (reason) (reth_diesis_pipeline_sparse_carry_fallback_reason_total)",
+    "exchange_index_delta_fallback_by_reason": "sum by (reason) (reth_diesis_exchange_index_delta_fallback_reason_total)",
+    "selected_engine_phase_ms_by_phase": "sum by (phase) (reth_diesis_selected_engine_phase_ms_sum)",
+    "selected_append_phase_ms_by_phase": "sum by (phase) (reth_diesis_selected_append_phase_ms_sum)",
+    "selected_retire_phase_ms_by_phase": "sum by (phase) (reth_diesis_selected_retire_phase_ms_sum)",
+    "dag_loop_turn_ms_by_branch": "sum by (branch) (reth_diesis_dag_loop_turn_ms_sum)",
     "horizon_block_cuts_by_stage_and_cause": "sum by (stage,cause) (reth_diesis_horizon_block_cuts_total)",
     "selected_owner_hold_ms_sum_by_site": f"sum by (site) (reth_diesis_lock_hold_ms_sum{{{SELECTED_OWNER_HOLD}}})",
     "selected_owner_hold_ms_count_by_site": f"sum by (site) (reth_diesis_lock_hold_ms_count{{{SELECTED_OWNER_HOLD}}})",
@@ -261,6 +294,21 @@ HISTOGRAMS: dict[str, str] = {
 BOTTLENECK_HISTOGRAMS: dict[str, tuple[str, str, str]] = {
     "selected_owner_lock_hold_ms": (
         "Selected owner lock hold (ms)", "reth_diesis_lock_hold_ms", 'lock="selected_owner"'
+    ),
+    "selected_owner_lock_wait_ms": (
+        "Selected owner lock wait (ms)", "reth_diesis_lock_wait_ms", 'lock="selected_owner"'
+    ),
+    "selected_fsync_ms": (
+        "Selected fsync duration (ms)", "reth_diesis_selected_fsync_ms", ""
+    ),
+    "mpt_author_child_open_ms": (
+        "MPT author child open (ms)", "reth_diesis_mpt_author_child_open_ms", ""
+    ),
+    "mpt_author_certified_to_confirmed_ms": (
+        "MPT certified to confirmed (ms)", "reth_diesis_mpt_author_certified_to_confirmed_ms", ""
+    ),
+    "pipeline_finalize_mpt_root_ms": (
+        "Pipeline finalize MPT root (ms)", "reth_diesis_pipeline_finalize_mpt_root_ms", ""
     ),
     **{
         f"mpt_publish_child_{phase}_ms": (
@@ -660,6 +708,17 @@ def print_summary(args: argparse.Namespace) -> int:
         ("quic_send_failed_by_op_msg", "Top QUIC send failure labels", 3),
         ("decode_failed_by_msg_id", "Top decode failure labels", 3),
         ("selected_fsyncs_by_site", "Selected fsyncs by site", None),
+        ("selected_fsync_wall_us_by_owner", "Selected fsync wall us by owner_held", None),
+        ("selected_fsync_us_by_site_owner", "Top selected fsync us by site", 8),
+        ("selected_object_commit_bytes_by_kind", "Selected object commit bytes by batch kind", None),
+        ("selected_object_member_bytes_by_kind", "Selected object member bytes by kind", None),
+        ("horizon_flow_held_ms_by_reason", "Horizon flow held ms by reason", None),
+        ("sparse_carry_fallback_by_reason", "Sparse carry fallbacks by reason", None),
+        ("exchange_index_delta_fallback_by_reason", "Exchange index delta fallbacks by reason", None),
+        ("selected_engine_phase_ms_by_phase", "Top selected engine phases (ms)", 6),
+        ("selected_append_phase_ms_by_phase", "Top selected append phases (ms)", 6),
+        ("selected_retire_phase_ms_by_phase", "Top selected retire phases (ms)", 6),
+        ("dag_loop_turn_ms_by_branch", "DAG loop turn ms by branch", None),
         ("horizon_block_cuts_by_stage_and_cause", "Horizon block cuts by stage and cause", None),
     ]:
         rows = [

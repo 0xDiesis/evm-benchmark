@@ -95,6 +95,7 @@ OUTCOME_RULES = ("bls-only", "hybrid")
 DEFAULT_OUTCOME_RULE = "bls-only"
 BLS_ONLY_EPOCH_ZERO = "epoch-zero-4v-bls-only.calldata"
 BLS_ONLY_PACKING_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing.calldata"
+BLS_ONLY_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing-carry.calldata"
 OUTCOME_RULE_KEYS = ("DIESIS_DEV_OUTCOME_SIGNATURE_RULE", "DIESIS_EPOCH_ZERO_CALLDATA_FILE")
 
 
@@ -276,7 +277,7 @@ def file_log_filter_record(value):
     return dict(file_log_filter=value, file_log_filter_source="fleet")
 
 
-def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=False):
+def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=False, packing_carry=False):
     """Validator keys selecting the genesis outcome signature rule, and the rule (None when the
     checkout predates the control). The rule and its epoch-zero artifact always travel together."""
     requested = environ.get("BENCH_DIESIS_OUTCOME_RULE") or None
@@ -285,7 +286,17 @@ def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=Fal
         raise SystemExit(f"BENCH_DIESIS_OUTCOME_RULE must be one of {', '.join(OUTCOME_RULES)}, not {rule!r}")
     epoch = Path(repo) / "docker" / "epoch"
     artifact = BLS_ONLY_EPOCH_ZERO
-    if packing:
+    if packing_carry:
+        if not packing:
+            raise SystemExit("DIESIS_DEV_EXECUTOR_PACKING_CARRY=true requires DIESIS_DEV_EXECUTOR_PACKING=true")
+        if rule == "hybrid":
+            raise SystemExit("DIESIS_DEV_EXECUTOR_PACKING_CARRY=true requires BENCH_DIESIS_OUTCOME_RULE=bls-only "
+                             "because no hybrid packing-carry epoch-zero artifact exists")
+        artifact = BLS_ONLY_PACKING_CARRY_EPOCH_ZERO
+        if not (epoch / artifact).is_file():
+            raise SystemExit(f"DIESIS_DEV_EXECUTOR_PACKING_CARRY=true requires a Diesis checkout with {artifact}. "
+                             f"This checkout is missing {epoch / artifact}")
+    elif packing:
         if rule == "hybrid":
             raise SystemExit("DIESIS_DEV_EXECUTOR_PACKING=true requires BENCH_DIESIS_OUTCOME_RULE=bls-only "
                              "because no hybrid packing epoch-zero artifact exists")
@@ -312,7 +323,8 @@ def render(repo, image_id, tag, profile_name, environ=None, project=DEFAULT_FLEE
     if clash:
         raise SystemExit(f"Select the outcome rule with BENCH_DIESIS_OUTCOME_RULE, not {', '.join(clash)}")
     rule_env, rule = outcome_rule_env(repo, environ, outcome_rule,
-                                     packing=env.get("DIESIS_DEV_EXECUTOR_PACKING") == "true")
+                                     packing=env.get("DIESIS_DEV_EXECUTOR_PACKING") == "true",
+                                     packing_carry=env.get("DIESIS_DEV_EXECUTOR_PACKING_CARRY") == "true")
     env.update(rule_env)
     files = ["-f", repo / "docker" / "docker-compose.e2e.yml"]
     signing = repo / "docker" / "docker-compose.mpt-signing.yml"
@@ -542,10 +554,19 @@ def start(project, aged_tag=None):
     values = read_profile(profile)
     cpu_base = 0
     if values.get("FLEET_PIN_CPUS") == "true" and values.get("FLEET_CPUS"):
-        busy = pinned_cpus(exclude={project})
-        cpu_base = choose_cpu_base(busy, docker_cpus(), int(float(values["FLEET_CPUS"])) * len(NODES))
-        if busy:
-            say(f"{project}: other fleets pin CPUs {sorted(busy)}; pinning validators from CPU {cpu_base}")
+        width = int(float(values["FLEET_CPUS"])) * len(NODES)
+        total_cpus = docker_cpus()
+        override = os.environ.get("BENCH_DIESIS_CPU_BASE")
+        if override is not None and override != "":
+            cpu_base = int(override)
+            if cpu_base < 0 or (total_cpus and cpu_base + width > total_cpus):
+                raise SystemExit(f"BENCH_DIESIS_CPU_BASE={cpu_base} out of range for width {width} on {total_cpus} CPUs")
+            say(f"{project}: pinning validators from CPU {cpu_base} (BENCH_DIESIS_CPU_BASE)")
+        else:
+            busy = pinned_cpus(exclude={project})
+            cpu_base = choose_cpu_base(busy, total_cpus, width)
+            if busy:
+                say(f"{project}: other fleets pin CPUs {sorted(busy)}; pinning validators from CPU {cpu_base}")
     aged_rule = aged_outcome_rule(aged_tag)
     compose, provenance = render(repo, image_id, ref.split(":", 1)[1], profile, project=project, block=block,
                                  outcome_rule=aged_rule or DEFAULT_OUTCOME_RULE, cpu_base=cpu_base)
