@@ -2,7 +2,7 @@
 """Independent chain-side observer for Diesis benchmark runs (docs/diesis-methodology.md).
 
 bench.sh starts it before the harness and sends SIGUSR1 when the load ends. It samples:
-  - node 1's block trace with transaction hashes (50 ms poll),
+  - block trace with transaction hashes (10 ms poll of the four heads in turn),
   - the all-four `finalized` head and the all-four latest height (100 ms),
   - each validator's Prometheus subset, Docker CPU and CFS throttling counters (5 s),
   - every validator's latest height, and each follower's when DIESIS_FOLLOWER_RPC is set (100 ms),
@@ -318,7 +318,7 @@ class Observer:
                     last = number
             except Exception as error:
                 self.err(f"blocks: {error}")
-            self.stop.wait(0.05)
+            self.stop.wait(0.01)
 
     def heads_loop(self):
         floor = all4 = int(rpc(RPC_URLS[0], "eth_blockNumber"), 16)
