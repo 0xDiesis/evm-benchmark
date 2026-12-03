@@ -34,6 +34,10 @@ Inputs (environment):
                         applies. Both profiles log to file at info: debug wrote 61 MB in 9
                         idle minutes on one node and inflates CPU figures; debug is an explicit
                         override for diagnostic arms
+  BENCH_DIESIS_DATA_ROOTS  four comma-separated directories on this Docker host, one per validator,
+                        each on its own disk. Validators that share a filesystem wait for each
+                        other's journal commits on every fsync, which machines of their own do not.
+                        A fresh fleet needs empty directories; the caller clears them
   BENCH_DIESIS_ENV      "K=V K=V" validator overrides (win over the profile), for any node flag
                         DIESIS_DEV_EXECUTOR_PACKING=true requires the BLS-only packing artifact
   E2E_<NAME>            node-Makefile spellings, applied as DIESIS_<NAME> overrides
@@ -314,6 +318,43 @@ def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=Fal
     return env, rule
 
 
+def data_roots(environ):
+    """One directory per validator from BENCH_DIESIS_DATA_ROOTS, or None for ordinary volumes."""
+    roots = [Path(root) for root in environ.get("BENCH_DIESIS_DATA_ROOTS", "").split(",") if root]
+    if not roots:
+        return None
+    if len(set(roots)) != len(NODES) or not all(root.is_absolute() for root in roots):
+        raise SystemExit(f"BENCH_DIESIS_DATA_ROOTS needs {len(NODES)} distinct absolute directories")
+    return roots
+
+
+def place_volumes(services, volumes, roots):
+    """Bind each validator's volumes to directories under its own root; returns the directories."""
+    directories = []
+    for name, root in zip(NODES, roots):
+        for volume in services[name].get("volumes", []):
+            if volume.get("type") != "volume":
+                continue
+            key = volume["source"]
+            if "driver_opts" in volumes[key]:
+                raise SystemExit(f"Volume {key} is shared by validators, so it cannot move to {root}")
+            directory = root / key
+            directories.append(directory)
+            volumes[key].update(driver="local", driver_opts=dict(type="none", o="bind", device=str(directory)))
+    return directories
+
+
+def prepare_data_directories(compose, fresh):
+    """Create the directories behind bound volumes. A fresh fleet must not start on old data."""
+    for key, volume in compose["volumes"].items():
+        directory = volume.get("driver_opts", {}).get("device")
+        if not directory:
+            continue
+        os.makedirs(directory, exist_ok=True)
+        if fresh and os.listdir(directory):
+            raise SystemExit(f"{directory} is not empty; clear it before a fresh fleet")
+
+
 def render(repo, image_id, tag, profile_name, environ=None, project=DEFAULT_FLEET, block=None,
            outcome_rule=DEFAULT_OUTCOME_RULE, cpu_base=0):
     environ = dict(os.environ if environ is None else environ)
@@ -346,7 +387,10 @@ def render(repo, image_id, tag, profile_name, environ=None, project=DEFAULT_FLEE
         interpolated |= set(re.findall(r"\$\{([A-Z0-9_]+)", Path(path).read_text()))
     log_filter = file_log_filter(profile, environ)
     compose = patch(rendered, image_id, env, profile, interpolated, project, cpu_base, file_log_filter=log_filter)
-    return compose, dict(checkout=str(repo), checkout_head=head, profile=profile_name, profile_values=profile,
+    roots = data_roots(environ)
+    if roots:
+        place_volumes(compose["services"], compose["volumes"], roots)
+    return compose, dict(data_roots=[str(root) for root in roots] if roots else None, checkout=str(repo), checkout_head=head, profile=profile_name, profile_values=profile,
                          validator_env=env, image_id=image_id, signing_overlay=signing.is_file(),
                          outcome_signature_rule=rule, cpu_base=cpu_base, **file_log_filter_record(log_filter),
                          cpusets={name: compose["services"][name].get("cpuset") for name in NODES})
@@ -573,6 +617,7 @@ def start(project, aged_tag=None):
     if aged_rule and provenance["outcome_signature_rule"] != aged_rule:
         raise SystemExit(f"Aged fleet {aged_tag} has a {aged_rule} genesis, not "
                          f"{provenance['outcome_signature_rule']}")
+    prepare_data_directories(compose, fresh=not aged_tag)
     directory = state_dir() / project
     directory.mkdir(parents=True, exist_ok=True)
     containers = [compose["services"][n]["container_name"] for n in NODES]

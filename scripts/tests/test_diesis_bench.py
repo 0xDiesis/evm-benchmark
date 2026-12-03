@@ -384,6 +384,30 @@ class Fleet(unittest.TestCase):
                              cpu_base=4)
         self.assertEqual([beside["services"][n]["cpuset"] for n in fleet.NODES], ["4-5", "6-7", "8-9", "10-11"])
 
+    def test_data_roots_give_each_validator_its_own_filesystem(self):
+        self.assertIsNone(fleet.data_roots({}))
+        for bad in ("/a,/b", "/a,/b,/c,/a", "a,/b,/c,/d"):
+            with self.assertRaises(SystemExit):
+                fleet.data_roots({"BENCH_DIESIS_DATA_ROOTS": bad})
+        with tempfile.TemporaryDirectory() as temp:
+            roots = fleet.data_roots({"BENCH_DIESIS_DATA_ROOTS": ",".join(f"{temp}/d{i}" for i in range(4))})
+            node = lambda i: dict(volumes=[dict(type="volume", source=f"data-{i}"), dict(type="bind", source="/x")])
+            services = {n: node(i) for i, n in enumerate(fleet.NODES)}
+            volumes = {f"data-{i}": dict(name=f"p_data-{i}") for i in range(4)} | {"prometheus": dict(name="p_prom")}
+            compose = dict(services=services, volumes=volumes)
+            fleet.place_volumes(services, volumes, roots)
+            self.assertEqual(volumes["data-2"], dict(name="p_data-2", driver="local", driver_opts=dict(
+                type="none", o="bind", device=f"{temp}/d2/data-2")))
+            self.assertEqual(volumes["prometheus"], dict(name="p_prom"))
+            fleet.prepare_data_directories(compose, fresh=True)
+            Path(temp, "d1", "data-1", "old").touch()
+            fleet.prepare_data_directories(compose, fresh=False)
+            with self.assertRaises(SystemExit):
+                fleet.prepare_data_directories(compose, fresh=True)
+            shared = {n: dict(volumes=[dict(type="volume", source="data")]) for n in fleet.NODES}
+            with self.assertRaises(SystemExit):
+                fleet.place_volumes(shared, {"data": {}}, roots)
+
     def test_file_log_filter_is_set_on_validators_only_when_chosen(self):
         node = lambda: dict(image="x", environment={}, command=["node", "--http", "--log.file.filter=debug"])
         rendered = lambda: dict(services={**{n: node() for n in fleet.NODES}, "prometheus": dict(ports=[])},
