@@ -182,6 +182,82 @@ It counts every user's fleets, one per compose project, matched by image ID. To 
 series' slot to another fleet, create the file named by `BENCH_DIESIS_HOLD_FILE`. The next arm
 tears its fleet down and waits until the file is removed.
 
+## Order-book action throughput
+
+Use `orderbook` for one action per direct SpotBook transaction and `orderbook-batch` for
+`submitExchangeActionsV2(bytes)` with ContinueOnReject. Both are sustained Diesis workloads.
+On a running development fleet, use fresh empty spot books for each arm and activate spot V2
+with signed limits for the batched arm. With the same seed and `--orderbook-batch-size N`,
+the same offered action count produces the same plan, including markets, sides, prices,
+lots and cancel ownership. On-chain order IDs are read again on each arm.
+
+```bash
+DIESIS_FLEET=external bash bench-targets/scripts/bench.sh --chain diesis --mode sustained \
+  --mix orderbook --orderbook-batch-size 8 --tps 20000 --duration 10 --tag spot-direct
+DIESIS_FLEET=external bash bench-targets/scripts/bench.sh --chain diesis --mode sustained \
+  --mix orderbook-batch --orderbook-batch-size 8 --tps 2500 --duration 10 --tag spot-v2
+```
+
+Set `DIESIS_RPC` to all validator RPC URLs and use the corresponding WS endpoint for external
+fleets. The examples offer 20,000 actions/s. For a 50,000-action/s offer, use 50,000 direct TPS
+or 6,250 batch TPS for 5 s. For a 200,000-action/s offer, use 200,000 direct TPS or 25,000 batch
+TPS for 1 s. Provision 2 CPU / 4 GiB per validator for the 20,000–50,000 finalized actions/s
+target and 8 vCPU / 16 GiB for the 200,000 target. Keep the resource settings matched within a
+comparison. The reserve confines the largest offers to short windows, so they can be dominated
+by finality startup time. A longer steady-state measurement at those rates needs a rolling
+cancel reserve or a larger book. These settings are offers and actual throughput comes from
+finalized receipts.
+
+The harness uses 400 senders, with the development governance key first. There are 320
+makers and 80 takers. One principal signs each group, with round-robin rotation within role.
+Each cycle has three placement groups, one cancel group and one taker group. Each lane in a
+cycle draws a market with the judged 40/35/25 weights. Three one-lot makers add depth on the
+same side and a two-lot taker crosses from the other side. Placements and cancel targets use
+the judged price zones. The books start with the judged 64 orders per side per market.
+Cancel reserve orders are seeded under the principal that signs their cancel group.
+Default `N=8` amortizes signatures and transaction overhead while limiting each taker group
+to 16 reserved fills. Set the same `N` for both arms to preserve action order and sender
+assignment. For direct calls `N` controls only that schedule.
+
+The market and per-user-per-market active-order bounds are 32,768, and the spot book bound
+across markets is 262,144. Plans include presign headroom in their capacity check. Roughly
+400,000 planned actions fill the hottest market's cancel reserve at the pinned concentration.
+Existing orders consume part of the same cap. The existing capped fleet profile allows 5,000
+pending pool slots per account. A slower node can hit pool limits before the offered rate.
+
+V2 also has a 16-bit action count, signed per-batch limits for bytes, actions, cancels,
+markets, fills, radix writes, storage operations, log count and log bytes, a per-action
+price-level limit and the chain's transaction/block gas limits. For `N=8` this workload
+needs up to 1,228 DXA2 bytes, 8 actions/cancels, 3 markets, 16 fills, 2 price levels per taker,
+3,584 radix writes, 3,056 storage operations, 136 logs and 35,584 log bytes. The batch gas
+limit is calldata intrinsic gas plus the node's V2 admission precharge. Direct calls use
+the judged gas limits. Before signing, the harness probes a widest-market batch of each
+kind with `eth_call` from its funded principal to SpotBook at its declared gas. A compatible
+node returns 96 bytes encoding `(result_hash, accepted_count, rejected_count)`. With a seeded
+book, a live check should also send one such transaction and confirm its block's
+`eth_getBlockReceipts` returns one indexed accepted or rejected V2 outcome per action from
+SpotBook. The receipt can succeed with both kinds of outcome.
+
+`diesis-metrics.json` adds an `orderbook` object. Offered actions include all load-phase
+transaction attempts, including warmup and failed RPC submissions. Accepted and rejected
+counts cover benchmark transactions in blocks reaching all-validator finality during the
+measured window. The observer counts one action from direct receipt status and, for successful
+V2 batches, reads the indexed `ExchangeActionAcceptedV2` and `ExchangeActionRejectedV2`
+logs. A taker counts as one action. Reverted V2 envelopes are reported separately because
+they emit no committed action outcomes. Missing, duplicate or incomplete outcomes invalidate
+the measurement. Finalized action rate divides accepted actions by window seconds, and
+the order-book transaction rate includes all finalized benchmark envelopes over that same
+window. Existing finalized TPS and submit-to-finalized latency retain their original definitions.
+
+The wire and precharge test vectors were generated using the node's
+`ExchangeActionBatchV2::encode_bounded` and `decode_bounded` with the limits from
+`crates/exchange-wire/tests/actions_v2.rs` (node source at `39edd6a70`). A standalone
+Rust driver linked the node-built `diesis_exchange_wire` rlib and printed the DXA2 bytes and
+the precharge from the decoded radix, storage and log-byte counters. It encoded a one-lot GTC
+buy at 999 on market `0x11…11`, then a second vector with that action, a cancel of
+`0x22…22` and a two-lot GTC sell at 990. The benchmark crate encodes the ABI wrapper and
+DXA2 itself.
+
 ## What the harness already provided
 
 | Area | Existing capability |

@@ -390,7 +390,10 @@ async fn async_main_with(mut config: config::Config, deps: &RuntimeDeps) -> anyh
         }
     }
 
-    if config.test_mode == types::TestMode::Evm && config.fund {
+    if config.test_mode == types::TestMode::Evm
+        && config.fund
+        && matches!(config.mix, types::Mix::Default | types::Mix::Judged)
+    {
         let deployer_key = &sender_keys[0];
         // The judged mix pins its contract counts; the default mix keeps 5/3/2.
         let (tokens, pairs, nfts) = match config.mix {
@@ -399,7 +402,7 @@ async fn async_main_with(mut config: config::Config, deps: &RuntimeDeps) -> anyh
                 0,
                 generators::judged_mix::NFT_COUNT as u32,
             ),
-            types::Mix::Default => (5, 3, 2),
+            _ => (5, 3, 2),
         };
         let contracts = (deps.deploy_contracts)(
             config.rpc.as_str(),
@@ -541,6 +544,7 @@ mod tests {
             test: "transfer".to_string(),
             execution: "burst".to_string(),
             mix: "default".into(),
+            orderbook_batch_size: generators::orderbook::DEFAULT_BATCH_SIZE,
             txs: 1,
             senders: 1,
             fund: false,

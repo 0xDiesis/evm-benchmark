@@ -22,6 +22,7 @@ source "${SCRIPT_DIR}/cargo-env.sh"
 CHAIN="diesis" MODE="burst" ENV="clean" TAG=""
 TXS=2000 TPS=200 DURATION=30 SENDERS=200 BATCH_SIZE=200 WORKERS=8
 OUT="" QUIET="true" FUND="true" TEST_MODE="transfer" REBUILD="false" DEV="false" MIX="default"
+ORDERBOOK_ARGS=() OBSERVER_MIX_ARGS=()
 TXS_SET="false" SENDERS_SET="false" BATCH_SIZE_SET="false" WORKERS_SET="false"
 FUND_SET="false"
 
@@ -46,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         --dev)         DEV="true";       shift ;;
         --test-mode)   TEST_MODE="$2";  shift 2 ;;
         --mix)         MIX="$2";        shift 2 ;;
+        --orderbook-batch-size) ORDERBOOK_ARGS=(--orderbook-batch-size "$2"); shift 2 ;;
         --help|-h)
             sed -n '2,4p' "$0"; echo ""
             echo "Usage: $0 [options]"
@@ -64,8 +66,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --no-fund            Skip auto-funding sender accounts"
             echo "  --dev                Use debug build image (faster compile, slower runtime)"
             echo "  --test-mode <mode>   transfer|evm (default: transfer)"
-            echo "  --mix <name>         default|judged: judged is the pinned Diesis judged mix (sustained only;"
-            echo "                       sets --test-mode evm and its pinned 400 senders)"
+            echo "  --mix <name>         default|judged|orderbook|orderbook-batch (special mixes use 400 senders)"
+            echo "  --orderbook-batch-size <n>  Actions per group in either order-book comparison (default: 8)"
             exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -108,7 +110,19 @@ case "${MIX}" in
             echo "ERROR: --mix judged pins 400 senders; drop --senders ${SENDERS}" >&2; exit 1
         fi
         TEST_MODE="evm" SENDERS=400 ;;
-    *) echo "ERROR: Unknown mix '${MIX}'. Use: default, judged" >&2; exit 1 ;;
+    orderbook|orderbook-batch)
+        if [[ "${CHAIN}" != "diesis" || "${MODE}" != "sustained" ]]; then
+            echo "ERROR: --mix ${MIX} requires --chain diesis --mode sustained" >&2; exit 1
+        fi
+        if [[ "${SENDERS_SET}" == "true" && "${SENDERS}" != "400" ]]; then
+            echo "ERROR: --mix ${MIX} uses 400 senders (320 makers, 80 takers)" >&2; exit 1
+        fi
+        if [[ "${BENCH_DIESIS_OBSERVE:-true}" != "true" ]]; then
+            echo "ERROR: --mix ${MIX} requires the Diesis observer for finalized action counts" >&2; exit 1
+        fi
+        TEST_MODE="evm" SENDERS=400
+        OBSERVER_MIX_ARGS=(--orderbook) ;;
+    *) echo "ERROR: Unknown mix '${MIX}'. Use: default, judged, orderbook, orderbook-batch" >&2; exit 1 ;;
 esac
 
 RUN_TAG="${TAG:-${ENV}}"
@@ -463,7 +477,7 @@ if [[ "${CHAIN}" == "diesis" && "${MODE}" == "sustained" && "${BENCH_DIESIS_OBSE
     env "DIESIS_RPC=${CHAIN_RPC}" ${CHAIN_METRICS:+"DIESIS_METRICS=${CHAIN_METRICS}"} \
         ${CHAIN_CONTAINERS:+"DIESIS_CONTAINERS=${CHAIN_CONTAINERS}"} \
         python3 "${SCRIPT_DIR}/diesis-observer.py" watch --run-dir "${RUN_DIR}" --target-tps "${TPS}" \
-        --duration "${DURATION}" --warmup "${BENCH_WARMUP_SECS:-0}" --drain "${BENCH_DIESIS_DRAIN_SECS:-150}" \
+        --duration "${DURATION}" --warmup "${BENCH_WARMUP_SECS:-0}" --drain "${BENCH_DIESIS_DRAIN_SECS:-150}" ${OBSERVER_MIX_ARGS[@]+"${OBSERVER_MIX_ARGS[@]}"} \
         > "${RUN_DIR}/observer.log" 2>&1 &
     OBSERVER_PID=$!
 fi
@@ -487,7 +501,7 @@ HARNESS_ARGS=(
     --rpc-endpoints "${CHAIN_RPC}" --ws "${CHAIN_WS}"
     --chain-id "${CHAIN_CHAIN_ID}" --bench-name "${CHAIN}_${MODE}"
     --senders "${SENDERS}" --workers "${WORKERS}"
-    --batch-size "${BATCH_SIZE}" --test "${TEST_MODE}" --mix "${MIX}"
+    --batch-size "${BATCH_SIZE}" --test "${TEST_MODE}" --mix "${MIX}" ${ORDERBOOK_ARGS[@]+"${ORDERBOOK_ARGS[@]}"}
     --finality-confirmations "${FINALITY_CONFIRMATIONS}"
     --out "${RUN_DIR}/report.json"
 )
@@ -537,10 +551,16 @@ else
 fi
 joltzu_snapshot after
 
+OBSERVER_EXIT=0
 if [[ -n "${OBSERVER_PID}" ]]; then
     echo "Waiting for the chain-side observer (finality drain up to ${BENCH_DIESIS_DRAIN_SECS:-150}s)..."
     kill -USR1 "${OBSERVER_PID}" 2>/dev/null || true
-    wait "${OBSERVER_PID}" || echo "WARNING: chain-side observer failed; see ${RUN_DIR}/observer.log" >&2
+    if wait "${OBSERVER_PID}"; then
+        :
+    else
+        OBSERVER_EXIT=$?
+        echo "WARNING: chain-side observer failed; see ${RUN_DIR}/observer.log" >&2
+    fi
     cat "${RUN_DIR}/observer.log"
 fi
 
@@ -664,4 +684,10 @@ fi
 # ── Done ─────────────────────────────────────────────────────────────────
 echo ""
 echo "Run directory: ${RUN_DIR}"
+if [[ "${MIX}" == "orderbook" || "${MIX}" == "orderbook-batch" ]]; then
+    if [[ "${HARNESS_EXIT}" -ne 0 ]]; then
+        exit "${HARNESS_EXIT}"
+    fi
+    exit "${OBSERVER_EXIT}"
+fi
 exit 0

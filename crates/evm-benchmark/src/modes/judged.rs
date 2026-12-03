@@ -14,8 +14,9 @@ use crate::generators::judged_mix::{
     self, ACTIVE_DEPTH_PER_SIDE, ACTIVE_LEVELS, Actors, Contracts, MAKER_LOTS, MARKETS, MID,
     RESERVE_LEVELS, RESERVE_OFFSET, SeededOrder, Skeleton,
 };
+use crate::generators::orderbook;
 use crate::generators::spot_book::{self, Side};
-use crate::types::{SignedTxWithMetadata, TransactionType};
+use crate::types::{Mix, SignedTxWithMetadata, TransactionType};
 use alloy_consensus::{SignableTransaction, TxLegacy};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_network::TxSignerSync;
@@ -72,21 +73,48 @@ pub async fn prepare(
         addresses.first() == Some(&DEV_GOVERNANCE),
         "the judged mix needs the development governance key 0x01 first in BENCH_KEY (it creates markets and holds TEST-USD/stDS)"
     );
-    let actors = Actors::from_senders(&addresses)?;
-    anyhow::ensure!(
-        config.evm_tokens.len() >= judged_mix::TOKEN_COUNT
-            && config.evm_nfts.len() >= judged_mix::NFT_COUNT,
-        "the judged mix needs {} ERC-20 and {} NFT contracts (deploy with --fund), got {} and {}",
-        judged_mix::TOKEN_COUNT,
-        judged_mix::NFT_COUNT,
-        config.evm_tokens.len(),
-        config.evm_nfts.len()
-    );
-    let contracts = Contracts {
-        tokens: config.evm_tokens[..judged_mix::TOKEN_COUNT].to_vec(),
-        nfts: config.evm_nfts[..judged_mix::NFT_COUNT].to_vec(),
+    let (actors, contracts, skeleton, group_size, batched) = match config.mix {
+        Mix::OrderBook(size) | Mix::OrderBookBatch(size) => {
+            let batched = matches!(config.mix, Mix::OrderBookBatch(_));
+            let size = usize::from(size);
+            let count = if batched {
+                total.checked_mul(size).context("action count overflow")?
+            } else {
+                total
+            };
+            (
+                orderbook::actors(&addresses)?,
+                Contracts {
+                    tokens: vec![],
+                    nfts: vec![],
+                },
+                orderbook::plan(count, size)?,
+                size,
+                batched,
+            )
+        }
+        _ => {
+            anyhow::ensure!(
+                config.evm_tokens.len() >= judged_mix::TOKEN_COUNT
+                    && config.evm_nfts.len() >= judged_mix::NFT_COUNT,
+                "the judged mix needs {} ERC-20 and {} NFT contracts (deploy with --fund), got {} and {}",
+                judged_mix::TOKEN_COUNT,
+                judged_mix::NFT_COUNT,
+                config.evm_tokens.len(),
+                config.evm_nfts.len()
+            );
+            (
+                Actors::from_senders(&addresses)?,
+                Contracts {
+                    tokens: config.evm_tokens[..judged_mix::TOKEN_COUNT].to_vec(),
+                    nfts: config.evm_nfts[..judged_mix::NFT_COUNT].to_vec(),
+                },
+                Skeleton::new(total, judged_mix::SEED),
+                0,
+                false,
+            )
+        }
     };
-    let skeleton = Skeleton::new(total, judged_mix::SEED);
     skeleton.check_capacity()?;
     let cancels = skeleton.cancels_per_market();
 
@@ -107,11 +135,20 @@ pub async fn prepare(
     sender
         .run("trader deposits", deposit_batch(&actors))
         .await?;
-    let (seeds, reserve_slots) = seed_batch(&actors, &cancels);
+    let cancel_owners =
+        (group_size != 0).then(|| orderbook::cancel_owners(&skeleton, group_size, &actors));
+    let (seeds, reserve_slots) = seed_batch_with_owners(&actors, &cancels, cancel_owners.as_ref());
     let receipts = sender.run("seed books", seeds).await?;
     let reserve = collect_reserve(&reserve_slots, &receipts)?;
 
-    let descs = skeleton.bind(&actors, &contracts, &reserve, judged_mix::SEED)?;
+    let descs = if group_size == 0 {
+        skeleton.bind(&actors, &contracts, &reserve, judged_mix::SEED)?
+    } else {
+        orderbook::bind(&skeleton, &actors, &reserve, group_size, batched)?
+    };
+    if batched {
+        probe_v2_limits(config, client, &descs, &skeleton, group_size).await?;
+    }
     let nonces = sender.pending_nonces(&addresses).await?;
     let pool = sign_in_plan_order(&descs, &keyring, &nonces, gas_price, config.chain_id)?;
 
@@ -119,7 +156,7 @@ pub async fn prepare(
     for d in &descs {
         *planned.entry(format!("{:?}", d.method)).or_default() += 1;
     }
-    let record = json!({
+    let mut record = json!({
         "mix": judged_mix::spec_summary(),
         "planned_transactions": total,
         "planned_by_type": planned,
@@ -134,7 +171,85 @@ pub async fn prepare(
         "setup_transactions": sender.sent,
         "setup_seconds": started.elapsed().as_secs_f64(),
     });
+    if group_size != 0 {
+        let mix = if batched {
+            "orderbook-batch"
+        } else {
+            "orderbook"
+        };
+        let mut spec = judged_mix::spec_summary();
+        spec["name"] = json!(mix);
+        spec["senders"] = json!({"total": orderbook::SENDERS, "makers": orderbook::MAKERS, "takers": orderbook::SENDERS - orderbook::MAKERS});
+        spec["kind_counts_per_group_cycle"] =
+            json!({"SpotPlace": 3 * group_size, "SpotCancel": group_size, "SpotTake": group_size});
+        for key in [
+            "schedule_block",
+            "kind_counts_per_block",
+            "tokens",
+            "nfts",
+            "recipients",
+            "approvals",
+            "gas_limits",
+        ] {
+            spec.as_object_mut()
+                .expect("mix spec is an object")
+                .remove(key);
+        }
+        record["mix"] = spec;
+        record["group_size"] = json!(group_size);
+        record["actions_per_transaction"] = json!(if batched { group_size } else { 1 });
+        record["planned_actions"] = json!(skeleton.slots.len());
+        record["planned_by_action"] = json!({
+            "SpotPlace": skeleton.slots.iter().filter(|slot| slot.kind == judged_mix::Kind::SpotPlace).count(),
+            "SpotCancel": cancels.iter().sum::<usize>(),
+            "SpotTake": skeleton.slots.iter().filter(|slot| slot.kind == judged_mix::Kind::SpotTake).count()
+        });
+        record
+            .as_object_mut()
+            .expect("run record is an object")
+            .remove("declared_gas_per_1000");
+    }
     Ok((pool, record))
+}
+
+async fn probe_v2_limits(
+    config: &Config,
+    client: &reqwest::Client,
+    descs: &[EvmTxDescriptor],
+    skeleton: &Skeleton,
+    group_size: usize,
+) -> Result<()> {
+    // The enabled V2 limits come from the chain's signed configuration.
+    // Within each kind the action count and admission work are constant.
+    // Select the descriptor that touches the most markets.
+    use std::collections::BTreeMap;
+    let mut probes: BTreeMap<usize, (usize, &EvmTxDescriptor)> = BTreeMap::new();
+    for (tx, slots) in descs.iter().zip(skeleton.slots.chunks(group_size)) {
+        let kind = slots[0].kind as usize;
+        let markets = slots
+            .iter()
+            .fold(0u8, |mask, slot| mask | (1 << slot.market))
+            .count_ones() as usize;
+        if probes
+            .get(&kind)
+            .is_none_or(|(previous, _)| markets > *previous)
+        {
+            probes.insert(kind, (markets, tx));
+        }
+    }
+    for (_, tx) in probes.into_values() {
+        let result = rpc_call(client, config.rpc.as_str(), "eth_call", json!([{
+            "from": format!("{:?}", tx.sender), "to": format!("{:?}", tx.to),
+            "data": format!("{}", tx.input), "gas": format!("{:#x}", tx.gas_limit),
+        }, "latest"])).await.context("V2 spot batch preflight failed; check chain activation, selected limits and batch size")?;
+        anyhow::ensure!(
+            result
+                .as_str()
+                .is_some_and(|value| value.len() == 2 + 2 * 96),
+            "V2 spot batch preflight expected a 96-byte result commitment, got {result}"
+        );
+    }
+    Ok(())
 }
 
 /// Create each pinned market unless it already exists (a reused chain).
@@ -243,6 +358,14 @@ pub fn seed_batch(
     actors: &Actors,
     cancels: &[usize; MARKETS.len()],
 ) -> (Vec<Planned>, Vec<(usize, usize)>) {
+    seed_batch_with_owners(actors, cancels, None)
+}
+
+fn seed_batch_with_owners(
+    actors: &Actors,
+    cancels: &[usize; MARKETS.len()],
+    owners: Option<&[Vec<Address>; MARKETS.len()]>,
+) -> (Vec<Planned>, Vec<(usize, usize)>) {
     let mut batch = Vec::new();
     let mut reserve = Vec::new();
     let mut owner = 0usize;
@@ -269,7 +392,8 @@ pub fn seed_batch(
             };
             reserve.push((m, batch.len()));
             let order = spot_book::limit_order(market, side, price, MAKER_LOTS);
-            batch.push(seed_call(next_owner(), order));
+            let maker = owners.map_or_else(&mut next_owner, |owners| owners[m][i as usize]);
+            batch.push(seed_call(maker, order));
         }
     }
     (batch, reserve)

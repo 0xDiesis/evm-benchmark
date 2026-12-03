@@ -286,6 +286,63 @@ class ObserverOutcomes(unittest.TestCase):
         self.assertEqual(parsed["0x02"], dict(status=0, gas=21000, makers=[]))
 
 
+class OrderBookMetrics(unittest.TestCase):
+    def test_batch_counts_only_finalized_benchmark_receipt_outcomes(self):
+        def log(index, accepted, address=observer.SPOT_BOOK):
+            topic = observer.ACTION_ACCEPTED_TOPIC if accepted else observer.ACTION_REJECTED_TOPIC
+            return dict(address=address, topics=[topic, "0x01", hex(index), "0x02"])
+
+        def receipt(h, status, logs=()):
+            return dict(transactionHash=h, status=hex(status), gasUsed="0x5208", logs=logs)
+
+        receipts = observer.parse_receipts([
+            receipt("good", 1, [log(0, True), log(1, False), log(2, True, "0x123")]),
+            receipt("duplicate", 1, [log(0, True), log(0, True)]),
+            receipt("incomplete", 1, [log(0, True)]),
+            receipt("revert", 0),
+            receipt("late", 1, [log(0, True), log(1, True)]),
+        ], orderbook=True)
+        methods = dict.fromkeys(["good", "duplicate", "incomplete", "revert", "missing", "late"], "SpotBatch")
+        metrics = observer.orderbook_metrics(
+            ["good", "duplicate", "incomplete", "revert", "missing", "unrelated"],
+            methods, receipts, attempted=10, size=2, window=5,
+        )
+        self.assertEqual(metrics, dict(
+            actions_offered=20, actions_accepted=1, actions_rejected=1,
+            finalized_actions_per_second=0.2, finalized_transactions_per_second=1,
+            finalized_transactions_with_unknown_outcomes=3, finalized_reverted_batches=1,
+        ))
+
+    def test_direct_counts_status_once_per_action_in_the_finalized_window(self):
+        obs = types.SimpleNamespace(lock=threading.Lock(), samples=[], exited=[], errors=[], heads=[], blocks={
+            1: dict(seen=W0, finalized=W0 + 1, hashes=["early"]),
+            2: dict(seen=W0 + 2, finalized=W0 + 3, hashes=["take", "cancel", "foreign"]),
+            3: dict(seen=W0 + 4, finalized=W0 + 6, hashes=["late"]),
+        })
+        receipts = {
+            "take": dict(status=1, gas=151408, makers=["maker1", "maker2"]),
+            "cancel": dict(status=0, gas=24288, makers=[]),
+            "foreign": dict(status=1, gas=21000, makers=[]),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "submit-log.csv"
+            path.write_text("hash,submit_us,method\n" + "".join(
+                f"{h},{int(W0 * 1e6)},{m}\n"
+                for h, m in [("early", "SpotPlace"), ("take", "SpotTake"),
+                             ("cancel", "SpotCancel"), ("late", "SpotPlace")]
+            ))
+            args = (obs, path, REPORT, 1000, 5, 2, 50000)
+            original = observer.window_metrics(*args, receipts=receipts)
+            updated = observer.window_metrics(*args, receipts=receipts, orderbook_size=1)
+        metrics = updated.pop("orderbook")
+        self.assertEqual(updated, original)
+        self.assertEqual(metrics["actions_offered"], updated["attempted"])
+        self.assertEqual(metrics["actions_accepted"], 1)
+        self.assertEqual(metrics["actions_rejected"], 1)
+        self.assertEqual(metrics["finalized_actions_per_second"], 1 / 3)
+        self.assertEqual(metrics["finalized_transactions_per_second"], 2 / 3)
+
+
 class Fleet(unittest.TestCase):
     def test_profiles_exist_and_capped_is_the_run_rule(self):
         capped = fleet.read_profile("capped")

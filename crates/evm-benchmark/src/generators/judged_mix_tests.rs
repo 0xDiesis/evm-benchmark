@@ -324,3 +324,22 @@ fn declared_gas_per_thousand_transactions() {
     // + 15% x 115,960 + 5% x 24,288 + 5% x 151,408, per 1,000.
     assert_eq!(declared_gas_per(1_000), 68_428_800);
 }
+
+#[test]
+fn judged_plan_digest() {
+    let (_, _, _, descriptors) = plan(3037);
+    let mut bytes = Vec::new();
+    for tx in descriptors {
+        bytes.extend_from_slice(tx.sender.as_slice());
+        bytes.extend_from_slice(tx.to.as_slice());
+        bytes.extend_from_slice(&tx.gas_limit.to_be_bytes());
+        bytes.extend_from_slice(&tx.value.to_be_bytes::<32>());
+        bytes.extend_from_slice(format!("{:?}", tx.method).as_bytes());
+        bytes.extend_from_slice(&(tx.input.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(&tx.input);
+    }
+    assert_eq!(
+        format!("{:#x}", keccak256(bytes)),
+        "0x0f34da387645d875b4daf7e512c44224dd358820119014424fc8a62810ffa4e1"
+    );
+}

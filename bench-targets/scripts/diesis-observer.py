@@ -63,6 +63,10 @@ INF = float("inf")
 # Spot-book trade fills (ExchangeTradeFillV2): topics[2] is the maker order id.
 SPOT_BOOK = "0xD1E515000000000000000000000000000000590D"
 TRADE_FILL_TOPIC = "0x74eea602401da7376b8e69a8401c0164dea612f7370c6d2ed8f016e86b19e5e2"
+ACTION_ACCEPTED_TOPIC = "0x3ca6ab0c0316f6313bc20abbc2dc769133834b25425e93a865b9ef0892d83e2f"
+ACTION_REJECTED_TOPIC = "0x919a92f6cab2e02a0599f1c76ab564597ac54873d064ae7b21c5ba8a8744d958"
+DIRECT_SPOT_METHODS = {"SpotPlace", "SpotCancel", "SpotTake"}
+
 
 
 def rpc(url, method, params=(), timeout=5):
@@ -75,7 +79,7 @@ def rpc(url, method, params=(), timeout=5):
     return data["result"]
 
 
-def parse_receipts(raw):
+def parse_receipts(raw, orderbook=False):
     """hash -> status (1/0), gas used and the spot-book maker order ids it filled, from one block's
     eth_getBlockReceipts result."""
     out = {}
@@ -85,10 +89,22 @@ def parse_receipts(raw):
                   and l["topics"][0].lower() == TRADE_FILL_TOPIC]
         out[r["transactionHash"].lower()] = dict(status=int(r["status"], 16), gas=int(r["gasUsed"], 16),
                                                  makers=makers)
+        if orderbook:
+            outcomes = {}
+            duplicate = False
+            for log in r.get("logs") or ():
+                topics = log.get("topics") or ()
+                if (log.get("address", "").lower() != SPOT_BOOK.lower() or len(topics) != 4
+                        or topics[0].lower() not in (ACTION_ACCEPTED_TOPIC, ACTION_REJECTED_TOPIC)):
+                    continue
+                index = int(topics[2], 16)
+                duplicate |= index in outcomes
+                outcomes[index] = topics[0].lower() == ACTION_ACCEPTED_TOPIC
+            out[r["transactionHash"].lower()]["action_outcomes"] = None if duplicate else outcomes
     return out
 
 
-def fetch_receipts(numbers, errors, workers=8):
+def fetch_receipts(numbers, errors, workers=8, orderbook=False):
     """Receipts for the given blocks, spread across FOLLOWER_URLS (when configured) or all
     RPC_URLS, read after the drain so the window carries no extra RPC load. A block whose
     receipts cannot be read leaves its hashes status-unknown."""
@@ -106,7 +122,7 @@ def fetch_receipts(numbers, errors, workers=8):
                     time.sleep(delay)
                     delay = min(delay * 2, 2.0)
                     continue
-                return parse_receipts(raw)
+                return parse_receipts(raw, orderbook)
             except Exception as error:
                 # The node refuses reads past its concurrency limit (-32005); back off and rotate.
                 if ("limit exceeded" in str(error) or len(urls) > 1) and attempt < 9:
@@ -399,7 +415,38 @@ def dispatch_pacing(times):
     return out
 
 
-def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_cap, receipts=None):
+def orderbook_metrics(finalized_hashes, methods, receipts, attempted, size, window):
+    """Only benchmark transactions in the all-validator finalized window."""
+    accepted = rejected = unknown = reverted_batches = transactions = 0
+    for h in finalized_hashes:
+        method = methods.get(h)
+        if method not in DIRECT_SPOT_METHODS and method != "SpotBatch":
+            continue
+        transactions += 1
+        receipt = receipts.get(h)
+        if not receipt or receipt.get("status") not in (0, 1):
+            unknown += 1
+        elif method in DIRECT_SPOT_METHODS:
+            accepted += receipt["status"]
+            rejected += 1 - receipt["status"]
+        elif receipt["status"] == 0:
+            # The outer checkpoint rolled back, so there are no action outcomes.
+            reverted_batches += 1
+        else:
+            outcomes = receipt.get("action_outcomes")
+            if outcomes is None or outcomes.keys() != set(range(size)):
+                unknown += 1
+                continue
+            accepted += sum(outcomes.values())
+            rejected += sum(not ok for ok in outcomes.values())
+    return dict(actions_offered=attempted * size, actions_accepted=accepted,
+                actions_rejected=rejected, finalized_actions_per_second=accepted / window,
+                finalized_transactions_per_second=transactions / window,
+                finalized_transactions_with_unknown_outcomes=unknown,
+                finalized_reverted_batches=reverted_batches)
+
+
+def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_cap, receipts=None, orderbook_size=None):
     """Compute every metric for one run; pure over the observer's recorded state.
 
     With `receipts` (hash -> status, gas, makers), finalized TPS counts successful receipts only and
@@ -429,6 +476,9 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     status = lambda h: receipts.get(h.lower(), {}).get("status")
     finalized_hashes = [h.lower() for b in blocks.values() if start <= b.get("finalized", -1) <= end
                         for h in (b.get("hashes") or ())]
+    if orderbook_size is not None:
+        methods = {h.lower(): method for h, _, method in rows}
+        r["orderbook"] = orderbook_metrics(finalized_hashes, methods, receipts, attempted, orderbook_size, window)
     reverted_n = sum(1 for h in finalized_hashes if status(h) == 0)
     unknown_n = sum(1 for h in finalized_hashes if status(h) is None)
     r["finalized_included_tps"] = len(finalized_hashes) / window
@@ -477,6 +527,10 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     r["reverted_share"] = reverted_window / (n + reverted_window) if n + reverted_window else None
     r["per_type"] = type_metrics(per_type, finalized_hashes, {h: m for h, _, m in rows}, receipts, window)
     r["invalid_reasons"] = []
+    if orderbook_size is not None:
+        unknown = r["orderbook"]["finalized_transactions_with_unknown_outcomes"]
+        if unknown:
+            r["invalid_reasons"].append(f"{unknown} finalized spot transactions have incomplete action outcomes")
     take = r["per_type"].get("SpotTake")
     if receipts and take is not None:
         # A taker that matched fewer than two distinct makers still succeeds; the judged mix needs two.
@@ -799,9 +853,15 @@ def watch(a):
     with obs.lock:
         numbers = [n for n, b in obs.blocks.items() if b.get("hashes") and b.get("seen", 0) >= load_start - 5]
     receipt_errors = []
-    receipts = fetch_receipts(numbers, receipt_errors) if a.receipts else None
+    orderbook_size = None
+    if a.orderbook:
+        if not a.receipts:
+            raise SystemExit("Order-book metrics require receipts")
+        record = json.loads((a.run_dir / "orderbook-mix.json").read_text())
+        orderbook_size = record["actions_per_transaction"]
+    receipts = fetch_receipts(numbers, receipt_errors, orderbook=a.orderbook) if a.receipts else None
     metrics = window_metrics(obs, a.run_dir / "submit-log.csv", report, a.target_tps, a.duration, a.warmup,
-                             a.pool_cap, receipts=receipts)
+                             a.pool_cap, receipts=receipts, orderbook_size=orderbook_size)
     metrics["receipt_errors"] = receipt_errors[:20]
     metrics["drain_s"] = time.time() - load_end
     metrics["finalized_agreement"] = agreement(obs, metrics["window_start"], metrics["window_end"])
@@ -825,6 +885,12 @@ def fmt(v, unit=""):
 
 
 def print_summary(m):
+    if "orderbook" in m:
+        book = m["orderbook"]
+        print(f"  Order book finalized:  {book['finalized_actions_per_second']:.1f} actions/s, "
+              f"{book['finalized_transactions_per_second']:.1f} transactions/s")
+        print(f"  Order book actions:    {book['actions_offered']} offered, {book['actions_accepted']} accepted, "
+              f"{book['actions_rejected']} rejected")
     f, rc = m["submit_to_finalized_s"], m["submit_to_receipt_s"]
     pb = m.get("per_block_median") or {}
     print("--- Diesis chain-side metrics (window "
@@ -891,6 +957,7 @@ def main():
     w.add_argument("--warmup", type=float, default=0)
     w.add_argument("--drain", type=float, default=150)
     w.add_argument("--pool-cap", type=int, default=50000)
+    w.add_argument("--orderbook", action="store_true", help="Count finalized spot actions from receipts")
     w.add_argument("--keep-raw", action="store_true", help="Keep submit-log.csv")
     w.add_argument("--no-receipts", dest="receipts", action="store_false",
                    help="Skip the post-drain receipt pass (finalized TPS then counts included transactions)")

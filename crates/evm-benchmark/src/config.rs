@@ -60,10 +60,13 @@ pub struct Args {
     #[arg(long, default_value = "burst")]
     pub execution: String,
 
-    /// EVM workload mix: default, or judged (the pinned Diesis judged mix;
-    /// requires --test evm and --execution sustained)
+    /// EVM workload mix: default, judged, orderbook, or orderbook-batch
     #[arg(long, default_value = "default")]
     pub mix: String,
+
+    /// Actions per order-book group. The direct mix sends each action separately.
+    #[arg(long, default_value_t = crate::generators::orderbook::DEFAULT_BATCH_SIZE, value_parser = clap::value_parser!(u16).range(1..))]
+    pub orderbook_batch_size: u16,
 
     // Burst parameters
     /// Number of transactions
@@ -267,12 +270,17 @@ impl Args {
         let mix = match self.mix.to_lowercase().as_str() {
             "default" => Mix::Default,
             "judged" => Mix::Judged,
+            "orderbook" => Mix::OrderBook(self.orderbook_batch_size),
+            "orderbook-batch" => Mix::OrderBookBatch(self.orderbook_batch_size),
             other => anyhow::bail!("Unknown mix: {}", other),
         };
-        if mix == Mix::Judged
+        if mix != Mix::Default
             && (test_mode != TestMode::Evm || execution_mode != ExecutionMode::Sustained)
         {
-            anyhow::bail!("--mix judged requires --test evm and --execution sustained");
+            anyhow::bail!(
+                "--mix {} requires --test evm and --execution sustained",
+                self.mix
+            );
         }
 
         // Parse comma-separated RPC endpoints
@@ -410,6 +418,7 @@ mod tests {
             test: "transfer".to_string(),
             execution: "burst".to_string(),
             mix: "default".into(),
+            orderbook_batch_size: crate::generators::orderbook::DEFAULT_BATCH_SIZE,
             txs: 100,
             senders: 10,
             waves: 4,

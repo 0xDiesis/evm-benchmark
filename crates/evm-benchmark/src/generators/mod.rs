@@ -4,6 +4,7 @@ pub mod contract_deploy;
 pub mod evm_mix;
 /// The pinned judged mixed-EVM workload for Diesis speed runs.
 pub mod judged_mix;
+pub mod orderbook;
 /// Simple ETH transfer generator.
 pub mod simple_transfer;
 /// Direct EVM calls to the Diesis exchange precompiles.

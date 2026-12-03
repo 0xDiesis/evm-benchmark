@@ -18,6 +18,8 @@ pub enum Mix {
     Default,
     /// The pinned judged mix for Diesis speed runs (`generators::judged_mix`).
     Judged,
+    OrderBook(u16),
+    OrderBookBatch(u16),
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub enum TransactionType {
     SpotCancel,
     /// Spot-book crossing limit order filling two makers.
     SpotTake,
+    /// A bounded V2 batch of spot actions.
+    SpotBatch,
 }
 
 // Per-transaction tracking

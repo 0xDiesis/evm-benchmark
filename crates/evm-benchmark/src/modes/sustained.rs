@@ -257,10 +257,15 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
 
     // The judged mix sets up its own state and signs one plan in order; the
     // other workloads sign per sender and interleave.
-    let pre_signed = if config.mix == Mix::Judged {
+    let pre_signed = if config.mix != Mix::Default {
         let (pool, record) =
             super::judged::prepare(config, &client, &sender_keys, gas_price, total_txs).await?;
-        let path = config.output.with_file_name("judged-mix.json");
+        let filename = if config.mix == Mix::Judged {
+            "judged-mix.json"
+        } else {
+            "orderbook-mix.json"
+        };
+        let path = config.output.with_file_name(filename);
         std::fs::write(&path, serde_json::to_vec_pretty(&record)?)
             .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", path.display(), e))?;
         pool
