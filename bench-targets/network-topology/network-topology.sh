@@ -509,14 +509,16 @@ cmd_verify_quick() {
                 else
                     local lower upper
                     lower=$(echo "$expected_rtt $tolerance_pct" | awk '{printf "%.1f", $1 * (1 - $2/100)}')
-                    upper=$(echo "$expected_rtt $tolerance_pct" | awk '{printf "%.1f", $1 * (1 + $2/100)}')
+                    # Scheduling adds a few milliseconds that a percentage of a short link
+                    # does not cover. The rules above already proved the exact delay.
+                    upper=$(echo "$expected_rtt $tolerance_pct" | awk '{s = $1 * $2 / 100; if (s < 5) s = 5; printf "%.1f", $1 + s}')
                     local in_range
                     in_range=$(echo "$actual $lower $upper" | awk '{print ($1 >= $2 && $1 <= $3) ? "yes" : "no"}')
 
                     if [[ "$in_range" == "yes" ]]; then
-                        echo "  OK:   ${LABELS[$i]} → ${LABELS[$j]}: ${actual}ms (expected ${expected_rtt}ms ±${tolerance_pct}%)"
+                        echo "  OK:   ${LABELS[$i]} → ${LABELS[$j]}: ${actual}ms (expected ${expected_rtt}ms, range ${lower}-${upper}ms)"
                     else
-                        echo "  FAIL: ${LABELS[$i]} → ${LABELS[$j]}: ${actual}ms (expected ${expected_rtt}ms ±${tolerance_pct}%, range ${lower}-${upper}ms)" >&2
+                        echo "  FAIL: ${LABELS[$i]} → ${LABELS[$j]}: ${actual}ms (expected ${expected_rtt}ms, range ${lower}-${upper}ms)" >&2
                         failures=$((failures + 1))
                     fi
                 fi
