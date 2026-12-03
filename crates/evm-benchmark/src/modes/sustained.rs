@@ -172,6 +172,30 @@ async fn run_block_tracker_task(
     let _ = block_tracker.run(tracker_run_duration).await;
 }
 
+/// One submitter per worker, each with its own connections.
+///
+/// A shared HTTP pool hands out its most recently used connection, so evenly
+/// spaced sends would all travel over a few sockets and hit a node's
+/// per-connection rate limit. Separate submitters act as separate clients.
+/// Their first endpoints are staggered so the endpoints share the load.
+fn worker_submitters(config: &Config, workers: usize) -> Result<Vec<Arc<Submitter>>> {
+    (0..workers)
+        .map(|worker| {
+            let mut urls = config.rpc_urls.clone();
+            let first = worker % urls.len().max(1);
+            urls.rotate_left(first);
+            Submitter::with_retry_profile(
+                urls,
+                &config.ws,
+                config.batch_size,
+                config.submission_method,
+                &config.retry_profile,
+            )
+            .map(Arc::new)
+        })
+        .collect()
+}
+
 /// Run sustained mode benchmark at target TPS for specified duration.
 ///
 /// Returns `(SustainedResult, effective_gas_price_wei)`.
@@ -186,18 +210,13 @@ async fn run_block_tracker_task(
 pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     let server_metrics_before = super::scrape_server_metrics_before(config).await;
     let health_monitor = super::start_health_monitor(config)?;
-    let dispatcher = Arc::new(Submitter::with_retry_profile(
-        config.rpc_urls.clone(),
-        &config.ws,
-        config.batch_size,
-        config.submission_method,
-        &config.retry_profile,
-    )?);
+    let worker_count = (config.worker_count as usize).max(1);
+    let submitters = worker_submitters(config, worker_count)?;
     let tracker = Arc::new(LatencyTracker::new());
     let metrics = Arc::new(MetricsExporter::new()?);
 
-    // Warm up the HTTP connection pool(s)
-    dispatcher.warm_up(10).await?;
+    // Open every worker's connections before the load starts.
+    futures::future::try_join_all(submitters.iter().map(|s| s.warm_up(1))).await?;
 
     // Resolve sender keys — supports multiple comma-separated keys in BENCH_KEY
     let sender_keys = if config.sender_keys.is_empty() {
@@ -217,7 +236,6 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
 
     let duration = Duration::from_secs(config.duration_secs);
     let target_tps = config.target_tps as usize;
-    let worker_count = (config.worker_count as usize).max(1);
 
     // Pre-sign enough transactions for the full run, distributed across all senders.
     let total_txs = presign_tx_count(target_tps, config.duration_secs, presign_headroom());
@@ -351,8 +369,7 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
 
     // Spawn worker tasks
     let mut handles = vec![];
-    for _worker_id in 0..worker_count {
-        let dispatcher = dispatcher.clone();
+    for dispatcher in submitters {
         let tracker = tracker.clone();
         let attempted_count = attempted_count.clone();
         let sent_count = sent_count.clone();
@@ -1292,6 +1309,40 @@ mod tests {
             Duration::from_millis(1),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn workers_send_over_their_own_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = sustained_test_config(&format!("http://{}", listener.local_addr().unwrap()));
+        let connections = Arc::new(AtomicU32::new(0));
+        let accepted = Arc::clone(&connections);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    while stream.read(&mut request).await.is_ok_and(|n| n > 0) {
+                        let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        // Sequential requests through one shared pool would reuse one connection.
+        for submitter in worker_submitters(&config, 4).unwrap() {
+            submitter.warm_up(1).await.unwrap();
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 4);
+        server.abort();
     }
 
     #[tokio::test]
