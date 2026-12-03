@@ -35,7 +35,13 @@ impl BlockTracker {
         finality_confirmations: u32,
     ) -> Self {
         let http_rpc_urls = vec![http_rpc_url.clone()];
-        Self::with_finality_urls(ws_url, http_rpc_url, http_rpc_urls, tracker, finality_confirmations)
+        Self::with_finality_urls(
+            ws_url,
+            http_rpc_url,
+            http_rpc_urls,
+            tracker,
+            finality_confirmations,
+        )
     }
 
     /// Create a block tracker that distributes HTTP block/receipt reads across `http_rpc_urls`.

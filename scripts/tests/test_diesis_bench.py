@@ -786,6 +786,21 @@ class Idle(unittest.TestCase):
         self.assertIn("| 1 | 2 | 32.5 (30.0–35.0) | 4.00 | 8.00 | 250/300 |", md)
 
 
+
+class DispatchPacing(unittest.TestCase):
+    def test_even_sends_fill_every_bucket_equally(self):
+        times = [1000 + i / 2000 + 1e-6 for i in range(4000)]
+        pacing = observer.dispatch_pacing(times)
+        self.assertEqual((pacing["per_1s"]["min"], pacing["per_1s"]["max"]), (2000, 2000))
+        self.assertLessEqual(pacing["per_10ms"]["max"], 21)
+
+    def test_synchronized_volleys_show_up_in_the_10_ms_buckets(self):
+        times = [1000 + volley * 0.1 for volley in range(20) for _ in range(256)]
+        pacing = observer.dispatch_pacing(times)
+        self.assertEqual(pacing["per_10ms"]["max"], 256)
+        self.assertEqual(pacing["per_10ms"]["p50"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

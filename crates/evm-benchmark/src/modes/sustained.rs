@@ -88,13 +88,20 @@ fn write_submit_log(
     out.flush()
 }
 
-fn worker_interval(tps_per_worker: f64) -> Duration {
-    if !tps_per_worker.is_finite() || tps_per_worker <= 0.0 {
-        return Duration::from_secs(1);
+/// Send offset of transaction `index` in an evenly spaced schedule.
+///
+/// Every worker takes its transactions from one shared schedule, so the offered
+/// load is one transaction per `1 / target_tps` regardless of the worker count.
+/// Independent per-worker timers started together and sent one volley of
+/// `worker_count` transactions per period.
+fn dispatch_offset(index: u32, target_tps: f64) -> Duration {
+    if index == 0 {
+        return Duration::ZERO;
     }
-    Duration::try_from_secs_f64(1.0 / tps_per_worker)
-        .unwrap_or(Duration::MAX)
-        .max(Duration::from_nanos(1))
+    if !target_tps.is_finite() || target_tps <= 0.0 {
+        return Duration::from_secs(u64::from(index));
+    }
+    Duration::try_from_secs_f64(f64::from(index) / target_tps).unwrap_or(Duration::MAX)
 }
 
 // Keep each sender's nonce order while exposing the whole sender set at the
@@ -312,8 +319,6 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     let pool_idx = Arc::new(AtomicU32::new(0));
 
     let start = Instant::now();
-    let tps_per_worker = target_tps as f64 / worker_count as f64;
-
     let timeline = Arc::new(Mutex::new(Vec::<WindowEntry>::new()));
     let attempted_count = Arc::new(AtomicU32::new(0));
     let sent_count = Arc::new(AtomicU32::new(0));
@@ -357,7 +362,6 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         let pre_signed = pre_signed.clone();
         let pool_idx = pool_idx.clone();
         let submit_log = submit_log.clone();
-        let worker_start = Instant::now();
 
         let handle = tokio::spawn(async move {
             run_worker(
@@ -369,8 +373,8 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
                 submission_errors,
                 metrics,
                 duration,
-                tps_per_worker,
-                worker_start,
+                target_tps as f64,
+                start,
                 pre_signed,
                 pool_idx,
                 submit_log,
@@ -522,9 +526,11 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     Ok((result, gas_price))
 }
 
-/// Worker: pulls pre-signed txs from the shared pool and submits at the target rate.
+/// Worker: claims the next pre-signed tx and submits it at its scheduled time.
 ///
-/// Uses `tokio::time::interval` for precise rate limiting.
+/// A worker that is late sends immediately, so slow responses delay sends
+/// instead of removing them from the offered load. A tx still unsent when the
+/// run ends is not attempted.
 /// Records submission errors back to the shared counter.
 #[allow(clippy::too_many_arguments)]
 async fn run_worker(
@@ -536,7 +542,7 @@ async fn run_worker(
     submission_errors: Arc<Mutex<Vec<SubmissionErrorSummary>>>,
     metrics: Arc<MetricsExporter>,
     duration: Duration,
-    tps_per_worker: f64,
+    target_tps: f64,
     start: Instant,
     pre_signed: Arc<Vec<crate::types::SignedTxWithMetadata>>,
     pool_idx: Arc<AtomicU32>,
@@ -544,14 +550,17 @@ async fn run_worker(
 ) {
     let pool_len = pre_signed.len() as u32;
 
-    let mut interval = tokio::time::interval(worker_interval(tps_per_worker));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    while start.elapsed() < duration {
-        interval.tick().await;
-
+    loop {
         let idx = pool_idx.fetch_add(1, Ordering::SeqCst);
         if idx >= pool_len {
+            break;
+        }
+        let offset = dispatch_offset(idx, target_tps);
+        if offset >= duration {
+            break;
+        }
+        tokio::time::sleep_until((start + offset).into()).await;
+        if start.elapsed() >= duration {
             break;
         }
 
@@ -853,20 +862,69 @@ mod tests {
     }
 
     #[test]
-    fn test_tps_distribution() {
-        let target_tps = 100.0;
-        let worker_count = 4;
-        let tps_per_worker = target_tps / worker_count as f64;
-        assert_eq!(tps_per_worker, 25.0);
-
-        let interval_ms = (1000.0 / tps_per_worker) as u64;
-        assert_eq!(interval_ms, 40);
+    fn dispatch_schedule_is_even_at_the_judged_rate() {
+        // 2,500 TPS is 25 transactions in every 10 ms bucket, whatever the worker count.
+        let mut buckets = std::collections::BTreeMap::new();
+        for index in 0..25_000u32 {
+            *buckets
+                .entry((dispatch_offset(index, 2_500.0).as_nanos() + 500) / 10_000_000)
+                .or_insert(0u32) += 1;
+        }
+        assert_eq!(buckets.len(), 1_000);
+        assert!(buckets.values().all(|count| *count == 25), "{buckets:?}");
     }
 
     #[test]
-    fn test_interval_supports_submillisecond_rates_without_zero_duration() {
-        assert_eq!(worker_interval(100_000.0), Duration::from_micros(10));
-        assert_eq!(worker_interval(f64::MAX), Duration::from_nanos(1));
+    fn dispatch_schedule_handles_rates_without_a_period() {
+        assert_eq!(dispatch_offset(0, 0.0), Duration::ZERO);
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(dispatch_offset(3, rate), Duration::from_secs(3));
+        }
+        assert_eq!(dispatch_offset(1, 0.5), Duration::from_secs(2));
+        assert_eq!(dispatch_offset(1, f64::MIN_POSITIVE), Duration::MAX);
+    }
+
+    #[tokio::test]
+    async fn concurrent_workers_share_one_send_schedule() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"jsonrpc": "2.0", "id": 0, "result": "0xabc"}
+            ])))
+            .mount(&mock_server)
+            .await;
+        let pool: Arc<Vec<_>> = Arc::new((0..200).map(sample_signed_tx).collect());
+        let log: SubmitLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let next = Arc::new(AtomicU32::new(0));
+        let submitter = make_submitter(&mock_server.uri());
+        let start = Instant::now();
+        let mut workers = Vec::new();
+        for _ in 0..64 {
+            workers.push(tokio::spawn(run_worker(
+                submitter.clone(),
+                Arc::new(LatencyTracker::new()),
+                Arc::new(AtomicU32::new(0)),
+                Arc::new(AtomicU32::new(0)),
+                Arc::new(AtomicU32::new(0)),
+                Arc::new(Mutex::new(Vec::new())),
+                test_metrics(),
+                Duration::from_millis(500),
+                100.0,
+                start,
+                pool.clone(),
+                next.clone(),
+                Some(log.clone()),
+            )));
+        }
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        // 100 TPS for 500 ms is 50 sends; unsynchronized workers would send 64 at once.
+        let mut sent: Vec<u64> = log.lock().unwrap().iter().map(|entry| entry.1).collect();
+        sent.sort_unstable();
+        assert!((40..=50).contains(&sent.len()), "sent {}", sent.len());
+        let spread = sent[sent.len() - 1] - sent[0];
+        assert!(spread >= 400_000, "sends spanned only {spread} us");
     }
 
     #[tokio::test]
@@ -996,36 +1054,6 @@ mod tests {
     }
 
     #[test]
-    fn test_interval_for_very_low_tps() {
-        assert_eq!(worker_interval(0.5), Duration::from_secs(2));
-    }
-
-    #[test]
-    fn test_interval_for_zero_tps() {
-        assert_eq!(worker_interval(0.0), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn test_interval_for_negative_tps() {
-        assert_eq!(worker_interval(-1.0), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn test_interval_for_nonfinite_tps() {
-        assert_eq!(worker_interval(f64::NAN), Duration::from_secs(1));
-        assert_eq!(worker_interval(f64::INFINITY), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn test_interval_preserves_fractional_milliseconds() {
-        assert_eq!(
-            worker_interval(1200.0 / 8.0),
-            Duration::from_nanos(6_666_667)
-        );
-        assert_eq!(worker_interval(2000.0), Duration::from_micros(500));
-    }
-
-    #[test]
     fn test_sender_pool_uses_every_sender_before_next_nonce() {
         let batches = vec![vec![(0, 7), (0, 8), (0, 9)], vec![(1, 2), (1, 3)], vec![]];
         assert_eq!(
@@ -1122,18 +1150,6 @@ mod tests {
     }
 
     // ── TPS distribution across workers ──────────────────────────────────
-
-    /// Worker interval for 1 TPS per worker is 1000ms.
-    #[test]
-    fn test_interval_for_1_tps() {
-        assert_eq!(worker_interval(1.0), Duration::from_secs(1));
-    }
-
-    /// Worker interval for 10 TPS is 100ms.
-    #[test]
-    fn test_interval_for_10_tps() {
-        assert_eq!(worker_interval(10.0), Duration::from_millis(100));
-    }
 
     /// Actual TPS: confirmed / duration.
     #[test]
@@ -1262,16 +1278,6 @@ mod tests {
     fn test_worker_count_minimum_one() {
         let worker_count = (0u32 as usize).max(1);
         assert_eq!(worker_count, 1);
-    }
-
-    /// Many workers split a low TPS target into tiny per-worker intervals.
-    #[test]
-    fn test_many_workers_low_tps_distribution() {
-        let target_tps = 10.0f64;
-        let worker_count = 100usize;
-        let tps_per_worker = target_tps / worker_count as f64;
-        assert!((tps_per_worker - 0.1).abs() < 0.001);
-        assert_eq!(worker_interval(tps_per_worker), Duration::from_secs(10));
     }
 
     #[tokio::test]

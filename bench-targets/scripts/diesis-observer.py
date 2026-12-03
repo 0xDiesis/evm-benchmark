@@ -382,6 +382,23 @@ class Observer:
         return threads
 
 
+def dispatch_pacing(times):
+    """How evenly the generator sent: accepted sends per second and per 10 ms, from the first send."""
+    if not times:
+        return None
+    first = min(times)
+    out = {}
+    for name, width in (("per_1s", 1.0), ("per_10ms", 0.01)):
+        counts = [0] * (int((max(times) - first) / width) + 1)
+        for t in times:
+            counts[int((t - first) / width)] += 1
+        # The last bucket is usually partial.
+        full = sorted(counts[:-1] or counts)
+        out[name] = dict(min=full[0], p50=full[len(full) // 2], p99=full[min(len(full) - 1, int(len(full) * 0.99))],
+                         max=full[-1], buckets=len(full))
+    return out
+
+
 def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_cap, receipts=None):
     """Compute every metric for one run; pure over the observer's recorded state.
 
@@ -404,7 +421,8 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     failed = results.get("failed", max(0, attempted - accepted))
     r.update(attempted=attempted, accepted=accepted, rejected=failed,
              rejection_reasons=(results.get("submission_errors") or [])[:5],
-             attempted_tps=attempted / submit_s, delivered_tps=accepted / submit_s)
+             attempted_tps=attempted / submit_s, delivered_tps=accepted / submit_s,
+             dispatch=dispatch_pacing([t for _, t, _ in rows]))
     in_window = [b for b in blocks.values() if start <= b["seen"] <= end]
     txs = lambda b: len(b.get("hashes") or ())
     receipts = receipts or {}
@@ -827,6 +845,10 @@ def print_summary(m):
           f"hold {fmt(pb.get('hold_ms_per_block'))} ms  quorum {fmt(pb.get('quorum_wait_ms_per_block'))} ms")
     print(f"  CPU ms/tx (median node): {fmt((m.get('cpu_s_per_tx_median') or 0) * 1000 or None)}  "
           f"empty blocks {fmt(m['empty_block_share'])}  pool slope {fmt(m['pool_slope_tx_per_s'])}/s")
+    if m.get("dispatch"):
+        one, ten = m["dispatch"]["per_1s"], m["dispatch"]["per_10ms"]
+        print(f"  Dispatch:               per 1 s min/p50/max {one['min']}/{one['p50']}/{one['max']}"
+              f"  per 10 ms min/p50/p99/max {ten['min']}/{ten['p50']}/{ten['p99']}/{ten['max']}")
     print(f"  Verdicts:               generator_bound={m['generator_bound']}  chain_saturated={m['chain_saturated']}"
           + (f"  EXITS={m['validator_exits']}" if m["validator_exits"] else ""))
     cores = m.get("cpu_cores_nodes") or {}
