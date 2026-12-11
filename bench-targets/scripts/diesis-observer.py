@@ -665,7 +665,7 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     if FOLLOWER_URLS:
         lag = [max(v) - f for _, v, fs in heads for f in fs if f is not None]
         r["follower_lag_blocks"] = spread(lag) | dict(max=max(lag, default=None))
-        # Seconds from node 1 first serving a height to the slowest follower serving it.
+        # Seconds from the first validator observation to the slowest follower serving it.
         first_seen = {n: b["seen"] for n, b in blocks.items()}
         reached, lag_s = {}, []
         for wall, _, fs in heads:
@@ -999,6 +999,28 @@ def freeze_observations(obs, cutoff):
     return frozen
 
 
+def wait_for_drain(obs, load_end, drain):
+    """Charge generator confirmation and reporting time to the same drain budget."""
+    if not 0 <= drain < INF:
+        raise ValueError("invalid drain duration")
+    cutoff = load_end + drain
+    now = time.time()
+    deadline = time.monotonic() + max(0, cutoff - now)
+    with obs.lock:
+        end_height = max((n for n, b in obs.blocks.items() if b.get("seen", INF) <= load_end), default=0)
+    pool = None
+    while time.monotonic() < deadline:
+        pool = pool_backlog()
+        now = time.time()
+        if now >= cutoff or time.monotonic() >= deadline:
+            return cutoff, False, None
+        with obs.lock:
+            if now >= load_end and drain_complete(obs.blocks, end_height, pool):
+                return now, True, pool
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
+    return cutoff, False, pool
+
+
 def watch(a):
     obs = Observer()
     logs = LogCounts(obs.containers, a.run_dir)
@@ -1009,27 +1031,18 @@ def watch(a):
     obs.run()
     (a.run_dir / "observer.pid").write_text(str(os.getpid()))
     done.wait()
-    load_end = time.time()
-    with obs.lock:
-        end_height = max(obs.blocks) if obs.blocks else 0
-    pool = None
-    drained = False
-    deadline = time.monotonic() + a.drain
-    while time.monotonic() < deadline:
-        pool = pool_backlog()
-        if time.monotonic() >= deadline:
-            pool = None
-            break
-        with obs.lock:
-            drained = drain_complete(obs.blocks, end_height, pool)
-        if drained:
-            break
-        time.sleep(max(0, min(2, deadline - time.monotonic())))
-    cutoff = min(time.time(), load_end + a.drain)
-    obs = freeze_observations(obs, cutoff)
+    try:
+        rows = read_submit_log(a.run_dir / "submit-log.csv")
+        if not rows:
+            raise SystemExit("Empty submit log")
+        load_start = min(t for _, t, _ in rows)
+        load_end = load_start + a.duration
+        cutoff, drained, pool = wait_for_drain(obs, load_end, a.drain)
+        obs = freeze_observations(obs, cutoff)
+    finally:
+        obs.stop.set()
+        log_counts = logs.stop()
     report = json.loads((a.run_dir / "report.json").read_text())
-    rows = read_submit_log(a.run_dir / "submit-log.csv")
-    load_start = min(t for _, t, _ in rows) if rows else time.time()
     with obs.lock:
         block_hashes = {n: b["block_hash"] for n, b in obs.blocks.items()
                         if b.get("hashes") and b.get("seen", 0) >= load_start - 5}
@@ -1055,7 +1068,7 @@ def watch(a):
     if metrics["validator_exits"]:
         metrics["invalid_reasons"].append("a validator exited")
     metrics["pool_pending_after_drain"] = pool
-    metrics["log_counts"] = logs.stop()
+    metrics["log_counts"] = log_counts
     # Replace the stdout copies with the complete file-log timeline where readable.
     metrics["timeline_source"] = {}
     for name in obs.containers:

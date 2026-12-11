@@ -254,6 +254,22 @@ class ObserverMetrics(unittest.TestCase):
         obs.blocks[4]["finalized"] = 7
         self.assertEqual(frozen.blocks, {1: dict(seen=1, finalized=2), 2: dict(seen=3), 4: dict(seen=4)})
 
+    def test_generator_confirmation_wait_consumes_the_drain_budget(self):
+        obs = types.SimpleNamespace(lock=threading.Lock(), blocks={1: dict(seen=1, finalized=2)})
+        with mock.patch.object(observer.time, "time", return_value=130), \
+                mock.patch.object(observer, "pool_backlog", return_value=0) as read:
+            # The generator spent 30 seconds waiting for confirmations.
+            self.assertEqual(observer.wait_for_drain(obs, 100, 10), (110, False, None))
+            read.assert_not_called()
+            self.assertEqual(observer.wait_for_drain(obs, 100, 150), (130, True, 0))
+            read.assert_called_once()
+
+    def test_pool_check_finishing_after_the_cutoff_cannot_mark_a_drain(self):
+        obs = types.SimpleNamespace(lock=threading.Lock(), blocks={1: dict(seen=1, finalized=2)})
+        with mock.patch.object(observer.time, "time", side_effect=[105, 111]), \
+                mock.patch.object(observer, "pool_backlog", return_value=0):
+            self.assertEqual(observer.wait_for_drain(obs, 100, 10), (110, False, None))
+
 
 FILL = observer.TRADE_FILL_TOPIC
 

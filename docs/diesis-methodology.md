@@ -290,7 +290,7 @@ lacked geo profiles, ceiling search, analytics, cross-chain comparison and sweep
 | Fleet from a node image or commit | `chains/diesis/fleet.py` renders the node checkout's `docker-compose.e2e.yml` plus `docker-compose.mpt-signing.yml` for an existing `diesis-node-e2e:<tag>` (default `<checkout HEAD>-release`). It never builds; `build-image.sh` does |
 | Resource profiles | `chains/diesis/profiles/capped.env` (the run rule) and `uncapped.env`; CPU, cpuset and memory limits are applied to the rendered compose |
 | Aged-chain reuse | `fleet.py age`; `AGED=<tag>` restarts the stopped aged fleet on its own volumes |
-| Per-transaction latency | The harness logs each accepted hash with its submit time (`BENCH_SUBMIT_LOG`). `diesis-observer.py` joins that log with node 1's block trace and the all-four finalized head |
+| Per-transaction latency | The harness logs each accepted hash with its submit time (`BENCH_SUBMIT_LOG`). `diesis-observer.py` joins that log with the rotating block trace and the all-four finalized head |
 | Diesis attribution | Per-node Prometheus deltas: selected-owner hold, MPT quorum wait, rounds/block, tx/block, interval; also empty-block share, CPU-seconds per tx (Docker), pool backlog slope |
 | Env and round timer | `BENCH_DIESIS_ENV="K=V ..."` for any node flag, or the node-Makefile `E2E_*` spellings (for example `E2E_MIN_ROUND_DELAY=20ms`). Ambient `DIESIS_*` values only feed the compose's own interpolation and are never injected: the node's strict configuration rejects any `DIESIS_*` key it does not consume, and workspace tooling exports such names |
 | Interleaved A/B | `ab.py` / `make ab`: A B B A …, medians and ranges, resumable |
@@ -375,11 +375,11 @@ first submission in the submit log; the observer and generator share the host cl
 | `per_type` | Per submit-log method: successful finalized TPS and share of successes, reverts, submit→finalized and submit→receipt p50/p90/p95/p99, mean gas used (successful and reverted receipts), and spot-book fills per successful transaction (`two_distinct_makers` for takers) |
 | `taker_fills`, `invalid_reasons` | Successful `SpotTake` transactions, how many filled two distinct makers, and fills per taker; a shortfall is an invalid reason (judged validity, above) |
 | `submit_to_finalized_s` p50/p90/p95/p99 | Every transaction submitted inside the window that did not revert: time from submission until all four validators' finalized head reached its block. Transactions never included, or not finalized by the end of the drain (`BENCH_DIESIS_DRAIN_SECS`, default 150), count as infinite, so a percentile that lands on them is `null`; `unfinalized_share` gives their share |
-| `submit_to_receipt_s` p50/p90/p95/p99 | The same population, to its block's first appearance on node 1 (10 ms poll) |
+| `submit_to_receipt_s` p50/p90/p95/p99 | The same population, to the first observed head that includes the transaction's block. The observer rotates between validators with a 10 ms delay between polls. |
 | `latest_to_finalized_s` | Per block in the window, finalized time minus first-seen time, weighted by transactions |
-| `committed_tps`, `all_four_latest_tps` | Same as finalized TPS, by node 1 first-seen time and by the time all four reached the height (the Nov 8-9 basis) |
-| `block_interval_ms` p50/p90/p95/p99 | Consecutive first-seen times on node 1, quantized to about 10 ms |
-| `drain_s`, `drain_complete` | Time after load stops until the observer freezes the sample, excluding receipt collection. Early completion requires all four validators to report empty pending, queued, basefee, and blob pools and all observed transaction blocks to finalize. |
+| `committed_tps`, `all_four_latest_tps` | Included transactions per second by first observation and by the time all four validators reached the height, respectively. These counts include reverts. |
+| `block_interval_ms` p50/p90/p95/p99 | Consecutive first-seen times across the rotating head polls. Multiple heights first seen in one poll share a timestamp. |
+| `drain_s`, `drain_complete` | Seconds from the end of the submission window to the observation cutoff. The generator’s confirmation wait consumes this budget. Later receipt lookups cannot extend it. Early completion requires all four validators to report empty pending, queued, basefee, and blob pools and all observed transaction blocks to finalize. |
 | `pool_pending_after_drain` | Largest combined subpool count on a validator at the last drain check. Missing or incomplete readings give `null`. |
 | `per_block_median` | Window deltas of each validator's Prometheus, median of four: tx/block, interval, `rounds_per_block` (Δ`consensus_current_round` ÷ Δblocks), selected-owner hold ms/block, MPT quorum wait ms/block. Bounds are the 5 s samples nearest the window edges (`bounds_s`) |
 | `hold_ms_per_block_5s`, `quorum_wait_ms_per_block_5s` | p50/p90/p95/p99 over the window's 5 s intervals on node 1 of the per-block mean |
