@@ -156,6 +156,43 @@ class ObserverMetrics(unittest.TestCase):
         self.assertIsNotNone(full["pool_full_at_s"])
         self.assertTrue(full["chain_saturated"])
 
+    def test_capacity_pressure_on_other_validators_without_double_counting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obs, log = synthetic(tmp)
+            args = (obs, log, REPORT, 1000, 57, 7, 50000)
+            for _, nodes, *_ in obs.samples:
+                nodes[2] = nodes[2] | observer.parse_prom(
+                    "reth_transaction_pool_pending_pool_transactions 31000\n"
+                    "reth_transaction_pool_queued_pool_transactions 25000\n"
+                    "reth_transaction_pool_pending_transactions_evicted 45\n")
+            # Independently capped subpools and pre-window evictions aren't saturation.
+            self.assertFalse(observer.window_metrics(*args)["chain_saturated"])
+            obs.samples[6][1][2].update(observer.parse_prom(
+                "reth_transaction_pool_queued_pool_transactions 49000\n"))
+            m = observer.window_metrics(*args)
+            self.assertTrue(m["chain_saturated"])
+            self.assertEqual(m["pool_pressure_at_s"], 25)
+            self.assertIsNone(m["pool_full_at_s"])  # existing node 1 slope boundary
+            obs.samples[6][1][2].update(observer.parse_prom(
+                "reth_transaction_pool_queued_pool_transactions 25000\n"))
+            for _, nodes, *_ in obs.samples[7:]:
+                nodes[2].update(observer.parse_prom("reth_transaction_pool_pending_transactions_evicted 48\n"))
+            m = observer.window_metrics(*args)
+            self.assertTrue(m["chain_saturated"])
+            self.assertEqual(m["pool_evictions_nodes"], [None, None, 3, None])
+            self.assertEqual(judged.summary(m, 8)["pool_evictions_nodes"], [None, None, 3, None])
+            self.assertEqual(m["pool_pressure_at_s"], 30)
+
+    def test_pool_pressure_is_limited_to_the_window_and_handles_resets(self):
+        def sample(t, counter, pending=0):
+            node = observer.parse_prom(f"reth_transaction_pool_queued_transactions_evicted {counter}\n"
+                                       f"reth_transaction_pool_pending_pool_transactions {pending}\n")
+            return t, [node] * 4
+
+        samples = [sample(1, 5, 50000), sample(2, 10), sample(3, 1), sample(4, 1), sample(5, 4, 50000)]
+        self.assertEqual(observer.pool_pressure(samples, 2, 4, 50000), (None, [0] * 4))
+        self.assertEqual(observer.pool_pressure(samples, 1, 3, 50000), (0, [5] * 4))
+
     def test_log_lines_count_parents_and_work_refusals_by_operation(self):
         counts = dict(unknown_parent_vertex=0, work_refused={}, work_admission_limit_errors=0)
         for line in ["\x1b[33mWARN\x1b[0m x: graph recovery: unknown parent vertex 0xab (absent) of vertex 0xcd round 9",

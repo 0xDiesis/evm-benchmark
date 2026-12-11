@@ -51,9 +51,12 @@ FOLLOWER_URLS = [u for u in os.environ.get("DIESIS_FOLLOWER_RPC", "").split(",")
 CONTAINERS = [c for c in os.environ.get("DIESIS_CONTAINERS", ",".join(f"diesis-e2e-node-{i}" for i in range(1, 5)))
               .split(",") if c]
 PROM = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)$")
+POOL_KINDS = ("pending", "queued", "basefee", "blob")
+POOL_COUNTS = {f"reth_transaction_pool_{kind}_pool_transactions" for kind in POOL_KINDS}
+POOL_EVICTIONS = tuple(f"reth_transaction_pool_{kind}_transactions_evicted" for kind in POOL_KINDS)
 KEEP = ("reth_sync_checkpoint", "reth_diesis_horizon_committed_transactions_total",
         "reth_diesis_consensus_current_round", "reth_diesis_lock_hold_ms_sum", "reth_diesis_mpt_certify_phase_ms",
-        "reth_diesis_mpt_certify_phase_ms_sum", "reth_transaction_pool_pending_pool_transactions",
+        "reth_diesis_mpt_certify_phase_ms_sum", *POOL_COUNTS, *POOL_EVICTIONS,
         "reth_diesis_commit_proposal_duplicate_skipped_total", "reth_diesis_producer_output_deferred_transactions_total",
         "reth_diesis_outcome_fallback_entries_total", "reth_diesis_outcome_fallback_resolved_total",
         "reth_diesis_horizon_flow_held_ms_total", "reth_diesis_tx_source_selected_primary_total",
@@ -505,6 +508,30 @@ def orderbook_metrics(finalized_hashes, methods, receipts, attempted, size, wind
                 finalized_reverted_batches=reverted_batches)
 
 
+def pool_pressure(samples, start, end, cap):
+    """Check each validator independently. Eviction can happen between gauge samples."""
+    first = None
+    previous = None
+    evictions = [None] * 4
+    for wall, nodes, *_ in samples:
+        if not start <= wall <= end:
+            continue
+        for i, node in enumerate(nodes):
+            # The capped profile sets the same limit on these three subpools.
+            # Blob capacity is separate. Its eviction counter still counts.
+            full = any(node.get((f"reth_transaction_pool_{kind}_pool_transactions", ""), 0) >= 0.98 * cap
+                       for kind in ("pending", "queued", "basefee"))
+            if previous is not None:
+                for name in POOL_EVICTIONS:
+                    old, new = previous[i].get((name, "")), node.get((name, ""))
+                    if old is not None and new is not None and new >= old:
+                        evictions[i] = (evictions[i] or 0) + int(new - old)
+            if first is None and (full or evictions[i]):
+                first = wall - start
+        previous = nodes
+    return first, evictions
+
+
 def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_cap, receipts=None, orderbook_size=None,
                    rows=None):
     """Compute every metric for one run; pure over the observer's recorded state.
@@ -722,6 +749,7 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     r["pool_pending_start_end"] = [pool[0][1], pool[-1][1]] if pool else None
     r["pool_slope_tx_per_s"] = slope([(t, v) for t, v in pool if full_at is None or t < full_at])
     r["pool_full_at_s"] = full_at
+    r["pool_pressure_at_s"], r["pool_evictions_nodes"] = pool_pressure(inner, start, end, pool_cap)
     peaks = {}
     for sample in inner:
         for name, used in (sample[4] if len(sample) > 4 else {}).items():
@@ -731,7 +759,7 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     r["host_load_1m"] = dict(median=statistics.median(loads), max=max(loads)) if loads else None
     r["generator_bound"] = r["attempted_tps"] < 0.95 * target_tps
     r["chain_saturated"] = (r["finalized_tps"] < 0.95 * r["attempted_tps"] or failed > 0.001 * max(attempted, 1)
-                            or full_at is not None)
+                            or r["pool_pressure_at_s"] is not None)
     r["validator_exits"] = obs.exited
     r["observer_errors"] = obs.errors
     return r
@@ -923,7 +951,6 @@ def pool_backlog():
     """Max pending + queued + basefee + blob count on a validator, or unknown."""
     if len(METRICS_URLS) != 4 or len({url.strip().rstrip("/") for url in METRICS_URLS if url.strip()}) != 4:
         return None
-    names = {f"reth_transaction_pool_{kind}_pool_transactions" for kind in ("pending", "queued", "basefee", "blob")}
     maximum = 0
     for url in METRICS_URLS:
         counts = {}
@@ -931,13 +958,13 @@ def pool_backlog():
             with urlopen(url, timeout=5) as response:
                 for line in response.read().decode().splitlines():
                     key, _, value = line.partition(" ")
-                    if key in names:
+                    if key in POOL_COUNTS:
                         if key in counts or not value.isdecimal():
                             return None
                         counts[key] = int(value)
         except (OSError, ValueError, http.client.HTTPException):
             return None
-        if counts.keys() != names:
+        if counts.keys() != POOL_COUNTS:
             return None
         maximum = max(maximum, sum(counts.values()))
     return maximum
@@ -1084,6 +1111,9 @@ def print_summary(m):
               f"  per 10 ms min/p50/p99/max {ten['min']}/{ten['p50']}/{ten['p99']}/{ten['max']}")
     print(f"  Verdicts:               generator_bound={m['generator_bound']}  chain_saturated={m['chain_saturated']}"
           + (f"  EXITS={m['validator_exits']}" if m["validator_exits"] else ""))
+    if m.get("pool_pressure_at_s") is not None:
+        print(f"  Pool pressure at {m['pool_pressure_at_s']:.1f} s, observed evictions by validator "
+              f"{m['pool_evictions_nodes']}")
     cores = m.get("cpu_cores_nodes") or {}
     throttled = m.get("throttled_s_per_s_nodes") or {}
     per_round = m.get("cpu_s_per_round_nodes") or {}

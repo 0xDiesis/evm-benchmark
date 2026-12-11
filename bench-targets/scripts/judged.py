@@ -128,6 +128,7 @@ def summary(m, max_load):
         finalized_agreement=agree.get("agree"), agreement_heights=[h["height"] for h in agree.get("heights", [])],
         validator_exits=m.get("validator_exits"), generator_bound=m.get("generator_bound"),
         chain_saturated=m.get("chain_saturated"), host_load_1m=load,
+        pool_pressure_at_s=m.get("pool_pressure_at_s"), pool_evictions_nodes=m.get("pool_evictions_nodes"),
         taker_fills=m.get("taker_fills"), invalid_reasons=m.get("invalid_reasons") or [],
         valid=not m.get("invalid_reasons"),
         functional_only=(load.get("max") or 0) > max_load)

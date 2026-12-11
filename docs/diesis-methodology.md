@@ -386,9 +386,10 @@ first submission in the submit log; the observer and generator share the host cl
 | `quorum_wait_ms_exporter` | The exporter's rolling per-certification quantiles, median over the window |
 | `cpu_s_per_tx_nodes`, `cpu_s_per_tx_median` | Container CPU-seconds over the window ÷ finalized transactions |
 | `pool_slope_tx_per_s`, `pool_full_at_s` | Linear slope of node 1's pending pool, up to the moment it reached 98% of its 50k cap |
+| `pool_pressure_at_s`, `pool_evictions_nodes` | First in-window sample where any validator reached 98% of its pending, queued, or base-fee cap or recorded an eviction. Counts are observed counter increases per validator across all four subpools. A transaction can be evicted on several validators. |
 | `empty_block_share` | Blocks first seen in the window with no transactions |
 | `generator_bound` | Attempted below 95% of target, the same threshold as the harness's `target hit`. The run measures the client, not the chain |
-| `chain_saturated` | Finalized below 95% of attempted, or rejections above 0.1%, or the pool reached its cap |
+| `chain_saturated` | Finalized below 95% of attempted, rejections above 0.1%, or pool pressure on any validator |
 | `validator_exits`, `host_load_1m` | Any validator that exited during the run; the median and max 1-minute host load in the window |
 | `peak_memory_bytes_nodes` | Each validator container's largest memory use over the 5 s samples (Docker stats: usage minus inactive file) |
 | `log_counts` | Per validator, from its log followed for the whole run: `unknown parent vertex` errors, selected-owner Work refusals by `operation` (retried or not) and Work-admission limit errors |
