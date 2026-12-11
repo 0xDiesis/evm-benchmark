@@ -8,6 +8,7 @@
 //! slots, and every one must succeed. The measured pool is then signed in plan
 //! order with each sender's nonces in sequence.
 
+use super::signed_pool::SignedPool;
 use crate::config::Config;
 use crate::generators::evm_mix::EvmTxDescriptor;
 use crate::generators::judged_mix::{
@@ -56,13 +57,13 @@ pub struct Planned {
 
 /// Build the judged pool for `total` transactions. Returns the signed pool in
 /// plan order and the run record written next to the report.
-pub async fn prepare(
+pub(super) async fn prepare(
     config: &Config,
     client: &reqwest::Client,
     sender_keys: &[String],
     gas_price: u128,
     total: usize,
-) -> Result<(Vec<SignedTxWithMetadata>, Value)> {
+) -> Result<(SignedPool, Value)> {
     let started = Instant::now();
     let signers: Vec<PrivateKeySigner> = sender_keys
         .iter()
@@ -73,9 +74,10 @@ pub async fn prepare(
         addresses.first() == Some(&DEV_GOVERNANCE),
         "the judged mix needs the development governance key 0x01 first in BENCH_KEY (it creates markets and holds TEST-USD/stDS)"
     );
+    let rolling = matches!(config.mix, Mix::OrderBookBatch(_));
     let (actors, contracts, skeleton, group_size, batched) = match config.mix {
-        Mix::OrderBook(size) | Mix::OrderBookBatch(size) => {
-            let batched = matches!(config.mix, Mix::OrderBookBatch(_));
+        Mix::OrderBook(size) | Mix::OrderBookBatch(size) | Mix::OrderBookBatchSeeded(size) => {
+            let batched = !matches!(config.mix, Mix::OrderBook(_));
             let size = usize::from(size);
             let count = if batched {
                 total.checked_mul(size).context("action count overflow")?
@@ -88,7 +90,13 @@ pub async fn prepare(
                     tokens: vec![],
                     nfts: vec![],
                 },
-                orderbook::plan(count, size)?,
+                if rolling {
+                    orderbook::RollingBook::validate_size(size)?;
+                    // Seed only the active ladder. Deep targets are created by the load.
+                    Skeleton { slots: vec![] }
+                } else {
+                    orderbook::plan(count, size)?
+                },
                 size,
                 batched,
             )
@@ -140,6 +148,47 @@ pub async fn prepare(
     let (seeds, reserve_slots) = seed_batch_with_owners(&actors, &cancels, cancel_owners.as_ref());
     let receipts = sender.run("seed books", seeds).await?;
     let reserve = collect_reserve(&reserve_slots, &receipts)?;
+    let mut nonces = sender.pending_nonces(&addresses).await?;
+    if rolling {
+        let mut schedule = orderbook::RollingBook::new(actors, nonces.clone(), group_size)?;
+        let probes = schedule.clone().next_cycle(true);
+        for (index, tx) in probes.iter().enumerate() {
+            // eth_call is stateless. The cancel probe must reject every
+            // target because the preceding place probe did not commit.
+            probe_v2(config, client, tx, group_size, index == 3).await?;
+        }
+        let chain_id = config.chain_id;
+        let mut descriptors = std::iter::repeat_with(move || schedule.next_cycle(false)).flatten();
+        // Bound memory by the number of actions rather than the run duration.
+        let chunk_size = 32_768 / group_size;
+        let pool = SignedPool::rolling(total, chunk_size, move |count| {
+            let chunk = descriptors.by_ref().take(count).collect::<Vec<_>>();
+            sign_chunk(&chunk, &keyring, &mut nonces, gas_price, chain_id)
+        })
+        .await?;
+        let cycles = total / 5;
+        let tail = total % 5;
+        let record = json!({
+            "mix": {
+                "name": "orderbook-batch", "seed": format!("{:#x}", judged_mix::SEED),
+                "senders": {"total": orderbook::SENDERS, "makers": orderbook::MAKERS, "takers": orderbook::SENDERS - orderbook::MAKERS},
+                "markets": judged_mix::spec_summary()["markets"],
+                "book": judged_mix::spec_summary()["book"],
+                "cancel_target": "nonce-ordered client ID", "maker_policy": "post-only", "taker_policy": "fill-or-kill",
+            },
+            "group_size": group_size, "actions_per_transaction": group_size, "planned_transactions": total,
+            "planned_actions": total * group_size, "signing_chunk_transactions": chunk_size,
+            "planned_by_action": {
+                "SpotPlace": (cycles * 3 + tail.min(3)) * group_size,
+                "SpotCancel": (cycles + usize::from(tail >= 4)) * group_size,
+                "SpotTake": cycles * group_size,
+            },
+            "markets_created": created,
+            "seeded": {"cancel_targets_per_market": cancels, "active_per_side_per_market": ACTIVE_DEPTH_PER_SIDE},
+            "setup_transactions": sender.sent, "setup_seconds": started.elapsed().as_secs_f64(),
+        });
+        return Ok((pool, record));
+    }
 
     let descs = if group_size == 0 {
         skeleton.bind(&actors, &contracts, &reserve, judged_mix::SEED)?
@@ -149,7 +198,6 @@ pub async fn prepare(
     if batched {
         probe_v2_limits(config, client, &descs, &skeleton, group_size).await?;
     }
-    let nonces = sender.pending_nonces(&addresses).await?;
     let pool = sign_in_plan_order(&descs, &keyring, &nonces, gas_price, config.chain_id)?;
 
     let mut planned: HashMap<String, usize> = HashMap::new();
@@ -173,7 +221,7 @@ pub async fn prepare(
     });
     if group_size != 0 {
         let mix = if batched {
-            "orderbook-batch"
+            "orderbook-batch-seeded"
         } else {
             "orderbook"
         };
@@ -209,7 +257,7 @@ pub async fn prepare(
             .expect("run record is an object")
             .remove("declared_gas_per_1000");
     }
-    Ok((pool, record))
+    Ok((SignedPool::ready(pool), record))
 }
 
 async fn probe_v2_limits(
@@ -238,17 +286,55 @@ async fn probe_v2_limits(
         }
     }
     for (_, tx) in probes.into_values() {
-        let result = rpc_call(client, config.rpc.as_str(), "eth_call", json!([{
+        probe_v2(config, client, tx, group_size, false).await?;
+    }
+    Ok(())
+}
+
+async fn probe_v2(
+    config: &Config,
+    client: &reqwest::Client,
+    tx: &EvmTxDescriptor,
+    size: usize,
+    missing_targets: bool,
+) -> Result<()> {
+    let result = rpc_call(
+        client,
+        config.rpc.as_str(),
+        "eth_call",
+        json!([{
             "from": format!("{:?}", tx.sender), "to": format!("{:?}", tx.to),
             "data": format!("{}", tx.input), "gas": format!("{:#x}", tx.gas_limit),
-        }, "latest"])).await.context("V2 spot batch preflight failed; check chain activation, selected limits and batch size")?;
-        anyhow::ensure!(
-            result
-                .as_str()
-                .is_some_and(|value| value.len() == 2 + 2 * 96),
-            "V2 spot batch preflight expected a 96-byte result commitment, got {result}"
-        );
-    }
+        }, "latest"]),
+    )
+    .await
+    .context(
+        "V2 spot batch preflight failed; check chain activation, selected limits and batch size",
+    )?;
+    check_v2_result(&result, size, missing_targets)
+}
+
+fn check_v2_result(result: &Value, size: usize, missing_targets: bool) -> Result<()> {
+    let data = hex::decode(
+        result
+            .as_str()
+            .and_then(|v| v.strip_prefix("0x"))
+            .context("V2 preflight returned no hex result")?,
+    )?;
+    anyhow::ensure!(data.len() == 96, "V2 preflight expected a 96-byte result");
+    let accepted = U256::from_be_slice(&data[32..64]);
+    let rejected = U256::from_be_slice(&data[64..]);
+    let expected = if missing_targets {
+        (0, size)
+    } else {
+        (size, 0)
+    };
+    anyhow::ensure!(
+        (accepted, rejected) == (U256::from(expected.0), U256::from(expected.1)),
+        "V2 preflight expected {} accepted and {} rejected, got {accepted} accepted and {rejected} rejected",
+        expected.0,
+        expected.1
+    );
     Ok(())
 }
 
@@ -440,17 +526,26 @@ pub fn sign_in_plan_order(
     gas_price: u128,
     chain_id: u64,
 ) -> Result<Vec<SignedTxWithMetadata>> {
+    sign_chunk(descs, keyring, &mut nonces.clone(), gas_price, chain_id)
+}
+
+fn sign_chunk(
+    descs: &[EvmTxDescriptor],
+    keyring: &HashMap<Address, PrivateKeySigner>,
+    next: &mut HashMap<Address, u64>,
+    gas_price: u128,
+    chain_id: u64,
+) -> Result<Vec<SignedTxWithMetadata>> {
     use rayon::prelude::*;
-    let mut next = nonces.clone();
     let assigned: Vec<u64> = descs
         .iter()
         .map(|d| {
-            let n = next.entry(d.sender).or_insert(0);
+            let n = next.get_mut(&d.sender).context("missing sender nonce")?;
             let nonce = *n;
-            *n += 1;
-            nonce
+            *n = n.checked_add(1).context("sender nonce exhausted")?;
+            Ok(nonce)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     descs
         .par_iter()
         .zip(assigned.par_iter())
@@ -497,6 +592,8 @@ struct SetupSender {
     chain_id: u64,
     gas_price: u128,
     keyring: HashMap<Address, PrivateKeySigner>,
+    /// A different RPC peer may still lag behind a successful setup wave.
+    nonce_floor: HashMap<Address, u64>,
     sent: usize,
     quiet: bool,
 }
@@ -514,6 +611,7 @@ impl SetupSender {
             chain_id: config.chain_id,
             gas_price,
             keyring,
+            nonce_floor: HashMap::new(),
             sent: 0,
             quiet: config.quiet,
         }
@@ -532,7 +630,10 @@ impl SetupSender {
                         json!([format!("{a:?}"), "pending"]),
                     )
                     .await?;
-                    Ok((a, hex_u64(&v)?))
+                    Ok((
+                        a,
+                        hex_u64(&v)?.max(self.nonce_floor.get(&a).copied().unwrap_or(0)),
+                    ))
                 })
                 .buffer_unordered(SETUP_READ_CONCURRENCY)
                 .collect()
@@ -580,12 +681,17 @@ impl SetupSender {
             let sends: Vec<Result<()>> = stream::iter(wave.iter().copied())
                 .map(|i| {
                     let raw = format!("0x{}", hex::encode(&signed[i].encoded));
+                    let expected = signed[i].hash;
                     let rpc = urls[i % urls.len()].as_str();
                     async move {
-                        rpc_call(client, rpc, "eth_sendRawTransaction", json!([raw]))
+                        let response = rpc_call(client, rpc, "eth_sendRawTransaction", json!([raw]))
                             .await
-                            .map(|_| ())
-                            .with_context(|| format!("{label}: send {i}"))
+                            .with_context(|| format!("{label}: send {i}"))?;
+                        anyhow::ensure!(
+                            response.as_str().and_then(|h| h.parse::<B256>().ok()) == Some(expected),
+                            "{label}: RPC returned the wrong transaction hash for setup transaction {i}"
+                        );
+                        Ok(())
                     }
                 })
                 .buffer_unordered(SETUP_SEND_CONCURRENCY)
@@ -627,6 +733,14 @@ impl SetupSender {
                     match result? {
                         None => still.push(i),
                         Some(receipt) => {
+                            anyhow::ensure!(
+                                receipt
+                                    .get("transactionHash")
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| h.parse::<B256>().ok())
+                                    == Some(signed[i].hash),
+                                "{label}: received the wrong setup receipt for transaction {i}"
+                            );
                             let status = receipt.get("status").and_then(Value::as_str);
                             anyhow::ensure!(
                                 status == Some("0x1"),
@@ -645,6 +759,9 @@ impl SetupSender {
             }
         }
         self.sent += signed.len();
+        for tx in &signed {
+            self.nonce_floor.insert(tx.sender, tx.nonce + 1);
+        }
         if !self.quiet {
             println!(
                 "judged setup: {label}: {} transactions in {:.1}s",
@@ -733,6 +850,33 @@ mod tests {
         assert!(!is_rate_limited(
             &json!({"code": -32000, "message": "nonce too low"})
         ));
+    }
+
+    #[tokio::test]
+    async fn pending_nonce_never_rewinds_after_successful_setup() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                {"jsonrpc": "2.0", "id": 1, "result": "0x5"}
+            )))
+            .mount(&server)
+            .await;
+        let peers = [Address::with_last_byte(1), Address::with_last_byte(2)];
+        let setup = SetupSender {
+            client: reqwest::Client::new(),
+            urls: vec![server.uri()],
+            chain_id: 19803,
+            gas_price: 1,
+            keyring: HashMap::new(),
+            nonce_floor: HashMap::from([(peers[0], 9), (peers[1], 3)]),
+            sent: 0,
+            quiet: true,
+        };
+        let next = setup.pending_nonces(&peers).await.unwrap();
+        assert_eq!(next[&peers[0]], 9);
+        assert_eq!(next[&peers[1]], 5);
     }
 
     #[tokio::test]
@@ -825,6 +969,39 @@ mod tests {
     }
 
     #[test]
+    fn rolling_cancel_follows_the_same_makers_nonce_across_signing_chunks() {
+        let keyring: HashMap<_, _> = (1..=orderbook::SENDERS)
+            .map(|id| {
+                let signer = PrivateKeySigner::from_str(&format!("0x{id:064x}")).unwrap();
+                (signer.address(), signer)
+            })
+            .collect();
+        let senders: Vec<_> = keyring.keys().copied().collect();
+        let mut cursors = senders
+            .iter()
+            .copied()
+            .map(|a| (a, 41))
+            .collect::<HashMap<_, _>>();
+        let mut plan =
+            orderbook::RollingBook::new(orderbook::actors(&senders).unwrap(), cursors.clone(), 4)
+                .unwrap();
+        let descs = [plan.next_cycle(false), plan.next_cycle(false)].concat();
+        let mut signed = Vec::new();
+        for chunk in descs.chunks(3) {
+            signed.extend(sign_chunk(chunk, &keyring, &mut cursors, 1, 19803).unwrap());
+        }
+        let (cycles, tail) = signed.as_chunks::<5>();
+        assert_eq!(cycles.len(), 2);
+        assert!(tail.is_empty());
+        for cycle in cycles {
+            assert_eq!(cycle[2].sender, cycle[3].sender);
+            assert_eq!(cycle[2].nonce + 1, cycle[3].nonce);
+            assert_eq!(cycle[2].nonce, 41);
+            assert_ne!(cycle[2].hash, cycle[3].hash);
+        }
+    }
+
+    #[test]
     fn signing_keeps_plan_order_and_per_sender_nonce_sequence() {
         let a = PrivateKeySigner::from_str(&format!("0x{:064x}", 11)).expect("key");
         let b = PrivateKeySigner::from_str(&format!("0x{:064x}", 12)).expect("key");
@@ -856,6 +1033,36 @@ mod tests {
                 (b.address(), 1)
             ]
         );
+        let mut cursor = nonces.clone();
+        let mut chunked = Vec::new();
+        for chunk in descs.chunks(2) {
+            chunked.extend(sign_chunk(chunk, &keyring, &mut cursor, 1, 19803).unwrap());
+        }
+        assert!(
+            signed
+                .iter()
+                .zip(&chunked)
+                .all(|(left, right)| left.hash == right.hash)
+        );
+        assert!(sign_chunk(&descs, &keyring, &mut HashMap::new(), 1, 19803).is_err());
+        cursor.insert(a.address(), u64::MAX);
+        assert!(sign_chunk(&descs, &keyring, &mut cursor, 1, 19803).is_err());
+    }
+
+    #[test]
+    fn preflight_distinguishes_accepted_actions_from_successful_calls() {
+        let result = |accepted: u8, rejected: u8| {
+            let mut data = [0u8; 96];
+            data[63] = accepted;
+            data[95] = rejected;
+            json!(format!("0x{}", hex::encode(data)))
+        };
+        assert!(check_v2_result(&result(8, 0), 8, false).is_ok());
+        assert!(check_v2_result(&result(0, 8), 8, true).is_ok());
+        assert!(check_v2_result(&result(7, 1), 8, false).is_err());
+        assert!(check_v2_result(&result(1, 7), 8, true).is_err());
+        assert!(check_v2_result(&result(0, 0), 8, false).is_err());
+        assert!(check_v2_result(&json!("0xno"), 8, false).is_err());
     }
 
     #[test]

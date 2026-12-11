@@ -66,6 +66,7 @@ TRADE_FILL_TOPIC = "0x74eea602401da7376b8e69a8401c0164dea612f7370c6d2ed8f016e86b
 ACTION_ACCEPTED_TOPIC = "0x3ca6ab0c0316f6313bc20abbc2dc769133834b25425e93a865b9ef0892d83e2f"
 ACTION_REJECTED_TOPIC = "0x919a92f6cab2e02a0599f1c76ab564597ac54873d064ae7b21c5ba8a8744d958"
 DIRECT_SPOT_METHODS = {"SpotPlace", "SpotCancel", "SpotTake"}
+WORD = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
 
@@ -79,32 +80,60 @@ def rpc(url, method, params=(), timeout=5):
     return data["result"]
 
 
-def parse_receipts(raw, orderbook=False):
+def parse_receipts(raw, orderbook=False, block_hash=None):
     """hash -> status (1/0), gas used and the spot-book maker order ids it filled, from one block's
     eth_getBlockReceipts result."""
     out = {}
     for r in raw or ():
+        if block_hash is not None and r.get("blockHash", "").lower() != block_hash:
+            raise ValueError("receipt block hash differs from observed block")
+        tx_hash = r["transactionHash"].lower()
+        if tx_hash in out:
+            raise ValueError("duplicate transaction receipt")
         makers = [l["topics"][2] for l in r.get("logs") or ()
                   if l.get("address", "").lower() == SPOT_BOOK.lower() and len(l.get("topics") or ()) > 2
                   and l["topics"][0].lower() == TRADE_FILL_TOPIC]
-        out[r["transactionHash"].lower()] = dict(status=int(r["status"], 16), gas=int(r["gasUsed"], 16),
-                                                 makers=makers)
+        out[tx_hash] = dict(status=int(r["status"], 16), gas=int(r["gasUsed"], 16), makers=makers)
         if orderbook:
             outcomes = {}
-            duplicate = False
+            invalid = False
+            fills = {}
+            order_ids = set()
             for log in r.get("logs") or ():
                 topics = log.get("topics") or ()
-                if (log.get("address", "").lower() != SPOT_BOOK.lower() or len(topics) != 4
-                        or topics[0].lower() not in (ACTION_ACCEPTED_TOPIC, ACTION_REJECTED_TOPIC)):
+                if log.get("address", "").lower() != SPOT_BOOK.lower() or not topics:
+                    continue
+                topic = topics[0].lower()
+                if topic not in (TRADE_FILL_TOPIC, ACTION_ACCEPTED_TOPIC, ACTION_REJECTED_TOPIC):
+                    continue
+                if len(topics) != 4 or not all(WORD.fullmatch(t) for t in topics[1:]):
+                    invalid = True
+                    continue
+                if topic == TRADE_FILL_TOPIC:
+                    fills.setdefault(topics[3].lower(), []).append(topics[2].lower())
                     continue
                 index = int(topics[2], 16)
-                duplicate |= index in outcomes
-                outcomes[index] = topics[0].lower() == ACTION_ACCEPTED_TOPIC
-            out[r["transactionHash"].lower()]["action_outcomes"] = None if duplicate else outcomes
+                accepted = topic == ACTION_ACCEPTED_TOPIC
+                # The generator sets clientActionId to bytes16(index + 1).
+                # The Solidity event right-pads it in the first indexed word.
+                data = log.get("data", "")
+                if (index in outcomes or int(topics[1], 16) != (index + 1) << 128
+                        or len(data) != (194 if accepted else 258)
+                        or not data.startswith("0x") or not re.fullmatch(r"[0-9a-fA-F]+", data[2:])
+                        or int(data[2:66], 16) not in (1, 2, 3) or int(data[66:90], 16)):
+                    invalid = True
+                    continue
+                outcomes[index] = accepted
+                if accepted and int(data[2:66], 16) == 1:
+                    order_ids.add("0x" + data[-64:].lower())
+            out[tx_hash]["action_outcomes"] = None if invalid else outcomes
+            out[tx_hash]["complete_takers"] = (len(order_ids) == sum(outcomes.values())
+                                                and fills.keys() == order_ids
+                                                and all(len(ids) == 2 == len(set(ids)) for ids in fills.values()))
     return out
 
 
-def fetch_receipts(numbers, errors, workers=8, orderbook=False):
+def fetch_receipts(numbers, errors, workers=8, orderbook=False, block_hashes=None):
     """Receipts for the given blocks, spread across FOLLOWER_URLS (when configured) or all
     RPC_URLS, read after the drain so the window carries no extra RPC load. A block whose
     receipts cannot be read leaves its hashes status-unknown."""
@@ -122,7 +151,7 @@ def fetch_receipts(numbers, errors, workers=8, orderbook=False):
                     time.sleep(delay)
                     delay = min(delay * 2, 2.0)
                     continue
-                return parse_receipts(raw, orderbook)
+                return parse_receipts(raw, orderbook, block_hashes[n] if block_hashes else None)
             except Exception as error:
                 # The node refuses reads past its concurrency limit (-32005); back off and rotate.
                 if ("limit exceeded" in str(error) or len(urls) > 1) and attempt < 9:
@@ -280,8 +309,17 @@ class Observer:
         self.captured = set()
         self.run_dir = None
         self.started = time.time()
-        self.sock = docker_socket()
-        present = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True).stdout.split()
+        # An external observer can still measure agreement and finality
+        # without Docker access to the validator hosts.
+        self.sock, present = None, []
+        if CONTAINERS:
+            try:
+                self.sock = docker_socket()
+                present = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True,
+                                         text=True, timeout=10, check=True).stdout.split()
+            except (OSError, subprocess.SubprocessError):
+                if os.environ.get("DIESIS_FLEET") != "external":
+                    raise
         self.containers = [c for c in CONTAINERS if c in present]
         if not self.containers:
             self.err("no local validator containers: CPU per transaction and exit detection are off")
@@ -314,7 +352,8 @@ class Observer:
                     if block is None:
                         break
                     with self.lock:
-                        self.blocks.setdefault(number, {}).update(seen=seen, hashes=block["transactions"])
+                        self.blocks.setdefault(number, {}).update(seen=seen, hashes=block["transactions"],
+                                                                  block_hash=block["hash"].lower())
                     last = number
             except Exception as error:
                 self.err(f"blocks: {error}")
@@ -416,48 +455,73 @@ def dispatch_pacing(times):
 
 
 def orderbook_metrics(finalized_hashes, methods, receipts, attempted, size, window):
-    """Only benchmark transactions in the all-validator finalized window."""
+    """Submitted actions span the load. Executed actions use receipts through drain.
+    The throughput numerator uses only successes reaching finality in the window."""
+    if type(size) is not int or not 1 <= size <= 65535:
+        raise ValueError("invalid actions_per_transaction")
+    finalized = set(finalized_hashes)
+    expected = set(range(size))
     accepted = rejected = unknown = reverted_batches = transactions = 0
-    for h in finalized_hashes:
-        method = methods.get(h)
-        if method not in DIRECT_SPOT_METHODS and method != "SpotBatch":
-            continue
-        transactions += 1
+    submitted = successful = failed = executed = 0
+    for h, method in methods.items():
+        if method not in DIRECT_SPOT_METHODS and method not in ("SpotBatch", "SpotBatchTake"):
+            raise ValueError(f"unexpected order-book method {method!r}")
+        if method in DIRECT_SPOT_METHODS and size != 1:
+            raise ValueError("direct order-book transactions must contain exactly one action")
+        submitted += size
+        in_window = h in finalized
+        transactions += in_window
         receipt = receipts.get(h)
         if not receipt or receipt.get("status") not in (0, 1):
-            unknown += 1
+            unknown += in_window
+            continue
         elif method in DIRECT_SPOT_METHODS:
-            accepted += receipt["status"]
-            rejected += 1 - receipt["status"]
+            ok = receipt["status"]
         elif receipt["status"] == 0:
             # The outer checkpoint rolled back, so there are no action outcomes.
-            reverted_batches += 1
+            reverted_batches += in_window
+            continue
         else:
             outcomes = receipt.get("action_outcomes")
-            if outcomes is None or outcomes.keys() != set(range(size)):
-                unknown += 1
+            if (outcomes is None or outcomes.keys() != expected
+                    or (method == "SpotBatchTake" and not receipt.get("complete_takers"))):
+                unknown += in_window
                 continue
-            accepted += sum(outcomes.values())
-            rejected += sum(not ok for ok in outcomes.values())
-    return dict(actions_offered=attempted * size, actions_accepted=accepted,
+            ok = sum(outcomes.values())
+        executed += size
+        successful += ok
+        failed += size - ok
+        if in_window:
+            accepted += ok
+            rejected += size - ok
+    return dict(actions_offered=attempted * size, actions_rpc_accepted=submitted,
+                actions_executed=executed, actions_successful=successful, actions_failed=failed,
+                actions_finalized_successful=accepted, actions_accepted=accepted,
                 actions_rejected=rejected, finalized_actions_per_second=accepted / window,
                 finalized_transactions_per_second=transactions / window,
                 finalized_transactions_with_unknown_outcomes=unknown,
                 finalized_reverted_batches=reverted_batches)
 
 
-def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_cap, receipts=None, orderbook_size=None):
+def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_cap, receipts=None, orderbook_size=None,
+                   rows=None):
     """Compute every metric for one run; pure over the observer's recorded state.
 
     With `receipts` (hash -> status, gas, makers), finalized TPS counts successful receipts only and
     reverted transactions leave the latency populations (reported as `reverted_share`); without
     them, the included basis applies. Per-type results key on the submit log's method column."""
-    rows = read_submit_log(submit_log)
+    if rows is None:
+        rows = read_submit_log(submit_log)
     if not rows:
         raise SystemExit("Empty submit log")
     load_start = min(t for _, t, _ in rows)
     start, end = load_start + warmup, load_start + duration
     window = end - start
+    if warmup < 0 or window <= 0:
+        raise ValueError("warmup must be nonnegative and shorter than the load")
+    methods = {h: method for h, _, method in rows}
+    if len(methods) != len(rows):
+        raise ValueError("duplicate transaction hash in submit log")
     with obs.lock:
         blocks = {n: dict(b) for n, b in obs.blocks.items() if "seen" in b}
     r = dict(window_start=start, window_end=end, window_s=window, warmup_s=warmup, target_tps=target_tps)
@@ -471,30 +535,44 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
              attempted_tps=attempted / submit_s, delivered_tps=accepted / submit_s,
              dispatch=dispatch_pacing([t for _, t, _ in rows]))
     in_window = [b for b in blocks.values() if start <= b["seen"] <= end]
-    txs = lambda b: len(b.get("hashes") or ())
+    # Match the submit log once. The same hashes feed inclusion, latency,
+    # per-method, action and finality metrics even on a shared network.
+    where, finalized_hashes = {}, []
+    for b in blocks.values():
+        b["count"] = 0
+        for tx in b.get("hashes") or ():
+            h = tx.lower()
+            if h not in methods:
+                continue
+            if h in where:
+                raise ValueError("duplicate benchmark transaction across observed blocks")
+            where[h] = b
+            b["count"] += 1
+            if start <= b.get("finalized", -1) <= end:
+                finalized_hashes.append(h)
+    txs = lambda b: b["count"]
+    read_status = receipts is not None
+    if orderbook_size is not None and not read_status:
+        raise ValueError("order-book measurements require receipts")
     receipts = receipts or {}
     status = lambda h: receipts.get(h.lower(), {}).get("status")
-    finalized_hashes = [h.lower() for b in blocks.values() if start <= b.get("finalized", -1) <= end
-                        for h in (b.get("hashes") or ())]
     if orderbook_size is not None:
-        methods = {h.lower(): method for h, _, method in rows}
         r["orderbook"] = orderbook_metrics(finalized_hashes, methods, receipts, attempted, orderbook_size, window)
     reverted_n = sum(1 for h in finalized_hashes if status(h) == 0)
-    unknown_n = sum(1 for h in finalized_hashes if status(h) is None)
+    unknown_n = sum(1 for h in finalized_hashes if status(h) not in (0, 1))
     r["finalized_included_tps"] = len(finalized_hashes) / window
-    if receipts:
+    if read_status:
         r["finalized_basis"] = "successful"
         r["finalized_tps"] = (len(finalized_hashes) - reverted_n - unknown_n) / window
     else:
         r["finalized_basis"] = "included"
         r["finalized_tps"] = r["finalized_included_tps"]
-    r["outcomes"] = dict(finalized_successful=len(finalized_hashes) - reverted_n - unknown_n if receipts else None,
-                         finalized_reverted=reverted_n if receipts else None,
-                         finalized_status_unknown=unknown_n if receipts else None,
+    r["outcomes"] = dict(finalized_successful=len(finalized_hashes) - reverted_n - unknown_n if read_status else None,
+                         finalized_reverted=reverted_n if read_status else None,
+                         finalized_status_unknown=unknown_n if read_status else None,
                          receipts_read=len(receipts))
     r["committed_tps"] = sum(txs(b) for b in in_window) / window
     r["all_four_latest_tps"] = sum(txs(b) for b in blocks.values() if start <= b.get("all4", -1) <= end) / window
-    where = {h.lower(): b for b in blocks.values() for h in (b.get("hashes") or ())}
     receipt, final, no_receipt, no_final, reverted_window = [], [], 0, 0, 0
     per_type = {}
     for h, sub, method in rows:
@@ -507,7 +585,7 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
             reverted_window += 1
             t["reverted_in_window"] += 1
             continue
-        if b is None:
+        if b is None or (read_status and status(h) != 1):
             no_receipt += 1
             no_final += 1
             for target in (receipt, final, t["receipt"], t["final"]):
@@ -525,14 +603,18 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     r["unfinalized_share"] = no_final / n if n else None
     r["unreceipted_share"] = no_receipt / n if n else None
     r["reverted_share"] = reverted_window / (n + reverted_window) if n + reverted_window else None
-    r["per_type"] = type_metrics(per_type, finalized_hashes, {h: m for h, _, m in rows}, receipts, window)
+    r["per_type"] = type_metrics(per_type, finalized_hashes, methods, receipts, window, read_status)
     r["invalid_reasons"] = []
+    if read_status and unknown_n:
+        r["invalid_reasons"].append(f"{unknown_n} finalized benchmark transactions lack valid receipts")
+    if not finalized_hashes:
+        r["invalid_reasons"].append("no benchmark transactions finalized in the measurement window")
     if orderbook_size is not None:
         unknown = r["orderbook"]["finalized_transactions_with_unknown_outcomes"]
         if unknown:
             r["invalid_reasons"].append(f"{unknown} finalized spot transactions have incomplete action outcomes")
     take = r["per_type"].get("SpotTake")
-    if receipts and take is not None:
+    if read_status and take is not None:
         # A taker that matched fewer than two distinct makers still succeeds; the judged mix needs two.
         ok, two = take["finalized_successful"], take["two_distinct_makers"]
         r["taker_fills"] = dict(successful=ok, two_distinct_makers=two, fills=take["fills"], valid=two == ok)
@@ -566,7 +648,7 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
                     lag_s.append(wall - first_seen[n])
         r["follower_lag_s"] = spread(lag_s)
     # Resource samples nearest the window bounds; per-node per-block deltas.
-    samples = [s for s in obs.samples if all(x is not None for x in s[1])]
+    samples = [s for s in obs.samples if len(s[1]) == 4 and all(x is not None for x in s[1])]
     inner = [s for s in samples if start - 2.5 <= s[0] <= end + 2.5]
     nodes = []
     if len(inner) >= 2:
@@ -653,7 +735,7 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     return r
 
 
-def type_metrics(per_type, finalized_hashes, methods, receipts, window):
+def type_metrics(per_type, finalized_hashes, methods, receipts, window, read_status):
     """Per method: successful finalized TPS and share, reverts, latency, gas used and spot-book fill
     shape (fills per successful transaction; takers that filled exactly two distinct makers)."""
     out = {}
@@ -661,9 +743,10 @@ def type_metrics(per_type, finalized_hashes, methods, receipts, window):
         method = methods.get(h, "unknown")
         t = per_type.setdefault(method, dict(submitted_in_window=0, reverted_in_window=0, receipt=[], final=[]))
         rec = receipts.get(h)
-        key = "status_unknown" if rec is None else ("successful" if rec["status"] == 1 else "reverted")
+        key = ("status_unknown" if not rec or rec.get("status") not in (0, 1)
+               else ("successful" if rec["status"] == 1 else "reverted"))
         t[key] = t.get(key, 0) + 1
-        if rec is None:
+        if key == "status_unknown":
             continue
         t.setdefault("gas_" + key, []).append(rec["gas"])
         if rec["status"] == 1:
@@ -676,10 +759,10 @@ def type_metrics(per_type, finalized_hashes, methods, receipts, window):
         ok = t.get("successful", 0)
         out[method] = dict(
             submitted_in_window=t["submitted_in_window"], reverted_in_window=t["reverted_in_window"],
-            finalized_successful=ok if receipts else None,
-            finalized_successful_tps=ok / window if receipts else None,
+            finalized_successful=ok if read_status else None,
+            finalized_successful_tps=ok / window if read_status else None,
             share_of_successful=ok / total if total else None,
-            finalized_reverted=t.get("reverted", 0) if receipts else None,
+            finalized_reverted=t.get("reverted", 0) if read_status else None,
             finalized_status_unknown=t.get("status_unknown", 0),
             submit_to_finalized_s=spread(t["final"]), submit_to_receipt_s=spread(t["receipt"]),
             gas_used_avg=mean(t.get("gas_successful")), gas_used_avg_reverted=mean(t.get("gas_reverted")),
@@ -688,24 +771,43 @@ def type_metrics(per_type, finalized_hashes, methods, receipts, window):
 
 
 def agreement(obs, start, end):
-    """All validators' block hashes at up to five finalized heights: the window's first, middle
+    """All validators' block hashes at up to four finalized heights: the window's first, middle
     and last finalized blocks and the final all-four finalized head."""
+    if len(RPC_URLS) != 4 or len({url.strip().rstrip("/") for url in RPC_URLS if url.strip()}) != 4:
+        return dict(agree=False, error="four distinct validator endpoints are required")
     try:
-        head = min(int(rpc(u, "eth_getBlockByNumber", ["finalized", False])["number"], 16) for u in RPC_URLS)
-    except Exception as error:
-        return dict(agree=None, error=str(error)[:200])
+        heads = {}
+        for u in RPC_URLS:
+            block = rpc(u, "eth_getBlockByNumber", ["finalized", False])
+            height, digest = int(block["number"], 16), block["hash"].lower()
+            if not WORD.fullmatch(digest) or height < 0:
+                raise ValueError("malformed finalized head")
+            if heads.setdefault(height, digest) != digest:
+                return dict(agree=False, error="conflicting finalized heads")
+        head = min(heads)
+    except Exception:
+        return dict(agree=None, error="could not read every validator's finalized head")
     with obs.lock:
-        window = sorted(n for n, b in obs.blocks.items() if start <= b.get("finalized", -1) <= end and n <= head)
+        window = sorted(n for n, b in obs.blocks.items() if start <= b.get("finalized", -1) <= end)
+        if not window or window[-1] > head:
+            return dict(agree=False, finalized_head=head, error="missing or regressed finalized window")
+        observed = {n: b.get("block_hash") for n, b in obs.blocks.items()}
     heights = sorted({h for h in (window[:1] + window[len(window) // 2:len(window) // 2 + 1] + window[-1:] + [head])})
     checked = []
     for h in heights:
         hashes = []
         for u in RPC_URLS:
             try:
-                hashes.append(rpc(u, "eth_getBlockByNumber", [hex(h), False])["hash"])
-            except Exception as error:
-                hashes.append(f"error: {str(error)[:80]}")
-        checked.append(dict(height=h, agree=len(set(hashes)) == 1, hashes=sorted(set(hashes))))
+                block = rpc(u, "eth_getBlockByNumber", [hex(h), False])
+                if int(block["number"], 16) != h or not WORD.fullmatch(block["hash"]):
+                    raise ValueError("wrong height or malformed hash")
+                hashes.append(block["hash"].lower())
+            except Exception:
+                continue
+        checked.append(dict(height=h, agree=len(hashes) == 4 and len(set(hashes)) == 1
+                            and heads.get(h, hashes[0]) == hashes[0]
+                            and (observed.get(h) is None or observed[h] == hashes[0]),
+                            hashes=sorted(set(hashes))))
     return dict(agree=all(c["agree"] for c in checked), finalized_head=head, heights=checked)
 
 
@@ -828,6 +930,7 @@ def watch(a):
     load_end = time.time()
     with obs.lock:
         end_height = max(obs.blocks) if obs.blocks else 0
+    pool = None
     deadline = time.monotonic() + a.drain
     while time.monotonic() < deadline:
         with obs.lock:
@@ -851,7 +954,8 @@ def watch(a):
     rows = read_submit_log(a.run_dir / "submit-log.csv")
     load_start = min(t for _, t, _ in rows) if rows else time.time()
     with obs.lock:
-        numbers = [n for n, b in obs.blocks.items() if b.get("hashes") and b.get("seen", 0) >= load_start - 5]
+        block_hashes = {n: b["block_hash"] for n, b in obs.blocks.items()
+                        if b.get("hashes") and b.get("seen", 0) >= load_start - 5}
     receipt_errors = []
     orderbook_size = None
     if a.orderbook:
@@ -859,12 +963,19 @@ def watch(a):
             raise SystemExit("Order-book metrics require receipts")
         record = json.loads((a.run_dir / "orderbook-mix.json").read_text())
         orderbook_size = record["actions_per_transaction"]
-    receipts = fetch_receipts(numbers, receipt_errors, orderbook=a.orderbook) if a.receipts else None
+    receipts = fetch_receipts(block_hashes, receipt_errors, orderbook=a.orderbook,
+                              block_hashes=block_hashes) if a.receipts else None
     metrics = window_metrics(obs, a.run_dir / "submit-log.csv", report, a.target_tps, a.duration, a.warmup,
-                             a.pool_cap, receipts=receipts, orderbook_size=orderbook_size)
+                             a.pool_cap, receipts=receipts, orderbook_size=orderbook_size, rows=rows)
+    if metrics["accepted"] != len(rows) or metrics["accepted"] + metrics["rejected"] != metrics["attempted"]:
+        metrics["invalid_reasons"].append("generator submission counts disagree with the submit log")
     metrics["receipt_errors"] = receipt_errors[:20]
     metrics["drain_s"] = time.time() - load_end
     metrics["finalized_agreement"] = agreement(obs, metrics["window_start"], metrics["window_end"])
+    if metrics["finalized_agreement"].get("agree") is not True:
+        metrics["invalid_reasons"].append("four-validator finalized agreement could not be established")
+    if metrics["validator_exits"]:
+        metrics["invalid_reasons"].append("a validator exited")
     metrics["pool_pending_after_drain"] = pool
     metrics["log_counts"] = logs.stop()
     # Replace the stdout copies with the complete file-log timeline where readable.
@@ -878,6 +989,8 @@ def watch(a):
     if not a.keep_raw:
         (a.run_dir / "submit-log.csv").unlink(missing_ok=True)
     print_summary(metrics)
+    if metrics["invalid_reasons"]:
+        raise SystemExit(1)
 
 
 def fmt(v, unit=""):
@@ -889,8 +1002,11 @@ def print_summary(m):
         book = m["orderbook"]
         print(f"  Order book finalized:  {book['finalized_actions_per_second']:.1f} actions/s, "
               f"{book['finalized_transactions_per_second']:.1f} transactions/s")
-        print(f"  Order book actions:    {book['actions_offered']} offered, {book['actions_accepted']} accepted, "
-              f"{book['actions_rejected']} rejected")
+        if "actions_rpc_accepted" in book:
+            print(f"  Order book load:       {book['actions_offered']} offered, "
+                  f"{book['actions_rpc_accepted']} accepted by RPC, {book['actions_executed']} executed, "
+                  f"{book['actions_successful']} successful through drain")
+        print(f"  Finalized outcomes:    {book['actions_accepted']} accepted, {book['actions_rejected']} rejected")
     f, rc = m["submit_to_finalized_s"], m["submit_to_receipt_s"]
     pb = m.get("per_block_median") or {}
     print("--- Diesis chain-side metrics (window "

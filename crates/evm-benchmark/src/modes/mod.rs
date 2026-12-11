@@ -1,6 +1,7 @@
 pub mod burst;
 pub mod ceiling;
 pub mod judged;
+mod signed_pool;
 pub mod sustained;
 
 use crate::config::Config;

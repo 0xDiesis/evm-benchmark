@@ -66,8 +66,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --no-fund            Skip auto-funding sender accounts"
             echo "  --dev                Use debug build image (faster compile, slower runtime)"
             echo "  --test-mode <mode>   transfer|evm (default: transfer)"
-            echo "  --mix <name>         default|judged|orderbook|orderbook-batch (special mixes use 400 senders)"
-            echo "  --orderbook-batch-size <n>  Actions per group in either order-book comparison (default: 8)"
+            echo "  --mix <name>         default|judged|orderbook|orderbook-batch|orderbook-batch-seeded (special mixes use 400 senders)"
+            echo "  --orderbook-batch-size <n>  Actions per order-book group (default: 4)"
             exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -110,7 +110,7 @@ case "${MIX}" in
             echo "ERROR: --mix judged pins 400 senders; drop --senders ${SENDERS}" >&2; exit 1
         fi
         TEST_MODE="evm" SENDERS=400 ;;
-    orderbook|orderbook-batch)
+    orderbook|orderbook-batch|orderbook-batch-seeded)
         if [[ "${CHAIN}" != "diesis" || "${MODE}" != "sustained" ]]; then
             echo "ERROR: --mix ${MIX} requires --chain diesis --mode sustained" >&2; exit 1
         fi
@@ -122,7 +122,7 @@ case "${MIX}" in
         fi
         TEST_MODE="evm" SENDERS=400
         OBSERVER_MIX_ARGS=(--orderbook) ;;
-    *) echo "ERROR: Unknown mix '${MIX}'. Use: default, judged, orderbook, orderbook-batch" >&2; exit 1 ;;
+    *) echo "ERROR: Unknown mix '${MIX}'. Use: default, judged, orderbook, orderbook-batch, orderbook-batch-seeded" >&2; exit 1 ;;
 esac
 
 RUN_TAG="${TAG:-${ENV}}"
@@ -559,7 +559,7 @@ if [[ -n "${OBSERVER_PID}" ]]; then
         :
     else
         OBSERVER_EXIT=$?
-        echo "WARNING: chain-side observer failed; see ${RUN_DIR}/observer.log" >&2
+        echo "ERROR: chain-side observer failed; see ${RUN_DIR}/observer.log" >&2
     fi
     cat "${RUN_DIR}/observer.log"
 fi
@@ -600,6 +600,10 @@ if [[ "${HARNESS_EXIT}" -ne 0 ]]; then
     echo ""
     echo "Run directory: ${RUN_DIR}"
     exit "${HARNESS_EXIT}"
+fi
+if [[ "${OBSERVER_EXIT}" -ne 0 ]]; then
+    echo "Run directory: ${RUN_DIR}"
+    exit "${OBSERVER_EXIT}"
 fi
 
 # ── Clear topology if applied ────────────────────────────────────────────
@@ -684,10 +688,4 @@ fi
 # ── Done ─────────────────────────────────────────────────────────────────
 echo ""
 echo "Run directory: ${RUN_DIR}"
-if [[ "${MIX}" == "orderbook" || "${MIX}" == "orderbook-batch" ]]; then
-    if [[ "${HARNESS_EXIT}" -ne 0 ]]; then
-        exit "${HARNESS_EXIT}"
-    fi
-    exit "${OBSERVER_EXIT}"
-fi
 exit 0

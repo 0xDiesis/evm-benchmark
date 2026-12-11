@@ -60,7 +60,7 @@ pub struct Args {
     #[arg(long, default_value = "burst")]
     pub execution: String,
 
-    /// EVM workload mix: default, judged, orderbook, or orderbook-batch
+    /// EVM workload mix: default, judged, orderbook, orderbook-batch, or orderbook-batch-seeded
     #[arg(long, default_value = "default")]
     pub mix: String,
 
@@ -272,6 +272,7 @@ impl Args {
             "judged" => Mix::Judged,
             "orderbook" => Mix::OrderBook(self.orderbook_batch_size),
             "orderbook-batch" => Mix::OrderBookBatch(self.orderbook_batch_size),
+            "orderbook-batch-seeded" => Mix::OrderBookBatchSeeded(self.orderbook_batch_size),
             other => anyhow::bail!("Unknown mix: {}", other),
         };
         if mix != Mix::Default

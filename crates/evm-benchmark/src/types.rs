@@ -18,8 +18,12 @@ pub enum Mix {
     Default,
     /// The pinned judged mix for Diesis speed runs (`generators::judged_mix`).
     Judged,
+    /// Direct SpotBook calls with receipt-derived order IDs.
     OrderBook(u16),
+    /// Steady-state V2 batches that pair deep orders and cancels by client ID.
     OrderBookBatch(u16),
+    /// V2 batches on the same pre-seeded schedule as direct SpotBook calls.
+    OrderBookBatchSeeded(u16),
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
@@ -60,6 +64,8 @@ pub enum TransactionType {
     SpotTake,
     /// A bounded V2 batch of spot actions.
     SpotBatch,
+    /// A V2 batch of two-lot takers.
+    SpotBatchTake,
 }
 
 // Per-transaction tracking

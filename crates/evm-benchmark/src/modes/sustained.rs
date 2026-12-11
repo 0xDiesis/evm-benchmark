@@ -1,3 +1,4 @@
+use super::signed_pool::SignedPool;
 use crate::config::Config;
 use crate::generators::evm_mix::EvmMixGenerator;
 use crate::metrics::MetricsExporter;
@@ -201,10 +202,9 @@ fn worker_submitters(config: &Config, workers: usize) -> Result<Vec<Arc<Submitte
 /// Returns `(SustainedResult, effective_gas_price_wei)`.
 ///
 /// # Strategy
-/// - Pre-sign a pool of transactions so the hot loop only does submission,
-///   not signing.
-/// - Interleave senders in a shared pre-signed pool; workers use
-///   `tokio::time::interval` without truncating fractional milliseconds.
+/// - Sign transactions ahead of submission. The rolling order book uses
+///   a bounded background signer.
+/// - Interleave senders on one shared schedule with absolute send deadlines.
 /// - BlockTracker is kept alive through the post-run confirmation wait.
 /// - Timeline task captures per-second metrics.
 pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
@@ -237,8 +237,19 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     let duration = Duration::from_secs(config.duration_secs);
     let target_tps = config.target_tps as usize;
 
-    // Pre-sign enough transactions for the full run, distributed across all senders.
-    let total_txs = presign_tx_count(target_tps, config.duration_secs, presign_headroom());
+    // A rolling schedule signs bounded chunks. Never sign headroom beyond
+    // the last scheduled send or truncate a larger pool to a u32 index.
+    let total_txs = if matches!(config.mix, Mix::OrderBookBatch(_)) {
+        target_tps
+            .checked_mul(usize::try_from(config.duration_secs)?)
+            .ok_or_else(|| anyhow::anyhow!("order book schedule size overflow"))?
+    } else {
+        presign_tx_count(target_tps, config.duration_secs, presign_headroom())
+    };
+    anyhow::ensure!(
+        (1..=u32::MAX as usize).contains(&total_txs),
+        "invalid sustained transaction count"
+    );
     let submit_log_path = std::env::var_os("BENCH_SUBMIT_LOG").map(std::path::PathBuf::from);
     let submit_log: Option<SubmitLog> = submit_log_path
         .as_ref()
@@ -246,7 +257,7 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
 
     if !config.quiet {
         println!(
-            "Pre-signing {} txs across {} senders for {}s @ {} TPS (gas: {} gwei)...",
+            "Preparing {} txs across {} senders for {}s @ {} TPS (gas: {} gwei)...",
             total_txs,
             num_keys,
             config.duration_secs,
@@ -331,17 +342,15 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
             sender_batches.push(signed);
         }
 
-        interleave_sender_batches(sender_batches)
+        SignedPool::ready(interleave_sender_batches(sender_batches))
     };
 
     if !config.quiet {
-        println!("Pre-signing complete. Starting benchmark...");
+        println!("Signed transactions ready. Starting benchmark...");
     }
 
-    let pre_signed = Arc::new(pre_signed);
-    let pool_idx = Arc::new(AtomicU32::new(0));
+    let pre_signed = Arc::new(Mutex::new(pre_signed));
 
-    let start = Instant::now();
     let timeline = Arc::new(Mutex::new(Vec::<WindowEntry>::new()));
     let attempted_count = Arc::new(AtomicU32::new(0));
     let sent_count = Arc::new(AtomicU32::new(0));
@@ -373,6 +382,7 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     ));
 
     // Spawn worker tasks
+    let start = Instant::now();
     let mut handles = vec![];
     for dispatcher in submitters {
         let tracker = tracker.clone();
@@ -382,7 +392,6 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         let submission_errors = submission_errors.clone();
         let metrics = metrics.clone();
         let pre_signed = pre_signed.clone();
-        let pool_idx = pool_idx.clone();
         let submit_log = submit_log.clone();
 
         let handle = tokio::spawn(async move {
@@ -398,7 +407,6 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
                 target_tps as f64,
                 start,
                 pre_signed,
-                pool_idx,
                 submit_log,
             )
             .await
@@ -423,8 +431,14 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     });
 
     // Wait for all workers to complete
-    for handle in handles {
-        let _ = handle.await;
+    let workers = futures::future::join_all(handles).await;
+    drop(pre_signed);
+    timeline_handle.abort();
+    for completion in workers {
+        if let Err(error) = completion.map_err(anyhow::Error::from).and_then(|r| r) {
+            tracker_handle.abort();
+            return Err(error);
+        }
     }
     let load_duration = start.elapsed();
     if let (Some(path), Some(log)) = (&submit_log_path, &submit_log) {
@@ -432,8 +446,6 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         write_submit_log(path, &entries)
             .map_err(|e| anyhow::anyhow!("Failed to write submit log {}: {}", path.display(), e))?;
     }
-
-    timeline_handle.abort();
 
     // Wait for remaining confirmations. Poll eth_getTransactionReceipt directly
     // (same approach as burst mode) for reliable confirmation tracking. The
@@ -566,17 +578,13 @@ async fn run_worker(
     duration: Duration,
     target_tps: f64,
     start: Instant,
-    pre_signed: Arc<Vec<crate::types::SignedTxWithMetadata>>,
-    pool_idx: Arc<AtomicU32>,
+    pre_signed: Arc<Mutex<SignedPool>>,
     submit_log: Option<SubmitLog>,
-) {
-    let pool_len = pre_signed.len() as u32;
-
+) -> Result<()> {
     loop {
-        let idx = pool_idx.fetch_add(1, Ordering::SeqCst);
-        if idx >= pool_len {
+        let Some((idx, signed_tx)) = pre_signed.lock().await.next().await? else {
             break;
-        }
+        };
         let offset = dispatch_offset(idx, target_tps);
         if offset >= duration {
             break;
@@ -586,7 +594,6 @@ async fn run_worker(
             break;
         }
 
-        let signed_tx = pre_signed[idx as usize].clone();
         attempted_count.fetch_add(1, Ordering::SeqCst);
         let submit_time = Instant::now();
         let submit_wall = SystemTime::now();
@@ -595,6 +602,22 @@ async fn run_worker(
             Ok(result) => {
                 let accepted = result.accepted_txs.len() as u32;
                 if accepted > 0 {
+                    if matches!(
+                        result.accepted_txs[0].method,
+                        TransactionType::SpotPlace
+                            | TransactionType::SpotCancel
+                            | TransactionType::SpotTake
+                            | TransactionType::SpotBatch
+                            | TransactionType::SpotBatchTake
+                    ) {
+                        anyhow::ensure!(
+                            accepted == 1
+                                && result.hashes.len() == 1
+                                && result.hashes[0].parse::<B256>().ok()
+                                    == Some(result.accepted_txs[0].hash),
+                            "RPC returned the wrong hash for a spot order transaction"
+                        );
+                    }
                     for tx in &result.accepted_txs {
                         tracker.record_submit_at(
                             tx.hash,
@@ -636,6 +659,7 @@ async fn run_worker(
             }
         }
     }
+    Ok(())
 }
 
 /// Timeline task: captures per-second metrics snapshot.
@@ -915,9 +939,10 @@ mod tests {
             ])))
             .mount(&mock_server)
             .await;
-        let pool: Arc<Vec<_>> = Arc::new((0..200).map(sample_signed_tx).collect());
+        let pool = Arc::new(Mutex::new(SignedPool::ready(
+            (0..200).map(sample_signed_tx).collect(),
+        )));
         let log: SubmitLog = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let next = Arc::new(AtomicU32::new(0));
         let submitter = make_submitter(&mock_server.uri());
         let start = Instant::now();
         let mut workers = Vec::new();
@@ -934,12 +959,11 @@ mod tests {
                 100.0,
                 start,
                 pool.clone(),
-                next.clone(),
                 Some(log.clone()),
             )));
         }
         for worker in workers {
-            worker.await.unwrap();
+            worker.await.unwrap().unwrap();
         }
         // 100 TPS for 500 ms is 50 sends; unsynchronized workers would send 64 at once.
         let mut sent: Vec<u64> = log.lock().unwrap().iter().map(|entry| entry.1).collect();
@@ -1378,16 +1402,48 @@ mod tests {
             Duration::from_secs(1),
             0.0,
             Instant::now() - Duration::from_millis(999),
-            Arc::new(vec![sample_signed_tx(0)]),
-            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(SignedPool::ready(vec![sample_signed_tx(0)]))),
             None,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(attempted_count.load(Ordering::SeqCst), 1);
         assert_eq!(sent_count.load(Ordering::SeqCst), 1);
         assert_eq!(error_count.load(Ordering::SeqCst), 0);
         assert_eq!(tracker.pending_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn wrong_orderbook_reply_hash_cannot_count_as_rpc_acceptance() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"jsonrpc": "2.0", "id": 0, "result": format!("{:?}", B256::ZERO)}
+            ])))
+            .mount(&server)
+            .await;
+        let mut tx = sample_signed_tx(1);
+        tx.method = TransactionType::SpotBatch;
+        tx.hash = B256::with_last_byte(1);
+        let accepted = Arc::new(AtomicU32::new(0));
+        let result = run_worker(
+            make_submitter(&server.uri()),
+            Arc::new(LatencyTracker::new()),
+            Arc::new(AtomicU32::new(0)),
+            accepted.clone(),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+            test_metrics(),
+            Duration::from_secs(1),
+            100.0,
+            Instant::now(),
+            Arc::new(Mutex::new(SignedPool::ready(vec![tx]))),
+            None,
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("wrong hash"));
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1421,11 +1477,11 @@ mod tests {
             Duration::from_secs(1),
             100.0,
             Instant::now() - Duration::from_millis(999),
-            Arc::new(vec![sample_signed_tx(1)]),
-            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(SignedPool::ready(vec![sample_signed_tx(1)]))),
             None,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(attempted_count.load(Ordering::SeqCst), 1);
         assert_eq!(sent_count.load(Ordering::SeqCst), 0);
@@ -1452,11 +1508,11 @@ mod tests {
             Duration::from_secs(1),
             100.0,
             Instant::now() - Duration::from_millis(999),
-            Arc::new(vec![sample_signed_tx(9)]),
-            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(SignedPool::ready(vec![sample_signed_tx(9)]))),
             None,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(attempted_count.load(Ordering::SeqCst), 1);
         assert_eq!(sent_count.load(Ordering::SeqCst), 0);
@@ -1484,11 +1540,11 @@ mod tests {
             Duration::from_secs(1),
             100.0,
             Instant::now() - Duration::from_millis(999),
-            Arc::new(vec![]),
-            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(SignedPool::ready(vec![]))),
             None,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(attempted_count.load(Ordering::SeqCst), 0);
         assert_eq!(sent_count.load(Ordering::SeqCst), 0);

@@ -132,6 +132,11 @@ const ORDER_CANCELLED_LOG_BYTES: u64 = 256;
 /// Node `order_precharge(GAS_LIMIT_ORDER, lots)`: the gas a limit order must
 /// have available before the precompile mutates anything.
 pub const fn limit_order_precharge(lots: u64) -> u64 {
+    GAS_LIMIT_ORDER + match_precharge(lots)
+}
+
+/// The V2 driver calls the same matcher with a zero selector base cost.
+pub(super) const fn match_precharge(lots: u64) -> u64 {
     let fills = if lots < MAX_ACTIVE_ORDERS_PER_MARKET {
         lots
     } else {
@@ -149,8 +154,7 @@ pub const fn limit_order_precharge(lots: u64) -> u64 {
         + V2_LOG_BYTES
         + ORDER_CANCELLED_LOG_BYTES
         + V2_LOG_BYTES;
-    GAS_LIMIT_ORDER
-        + fills * GAS_PER_FILL
+    fills * GAS_PER_FILL
         + changed_levels * GAS_PER_CHANGED_LEVEL
         + radix_nodes * GAS_PER_RADIX_NODE
         + storage_ops * GAS_PER_MATCH_STORAGE_OP

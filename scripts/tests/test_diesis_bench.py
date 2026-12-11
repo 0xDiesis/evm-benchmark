@@ -6,6 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
+import subprocess
+import sys
 import tempfile
 import threading
 import types
@@ -186,6 +189,13 @@ def with_methods(tmp):
 
 
 class ObserverOutcomes(unittest.TestCase):
+    def test_external_observer_needs_no_local_container_daemon(self):
+        with mock.patch.dict(os.environ, DIESIS_FLEET="external"), \
+                mock.patch.object(observer, "docker_socket", side_effect=FileNotFoundError):
+            obs = observer.Observer()
+            self.assertEqual(obs.containers, [])
+            self.assertIn("exit detection", obs.errors[0])
+
     def metrics(self, drop_receipts=0):
         with tempfile.TemporaryDirectory() as tmp:
             obs, log, receipts = with_methods(tmp)
@@ -226,6 +236,55 @@ class ObserverOutcomes(unittest.TestCase):
             m["finalized_tps"] * m["window_s"],
             m["finalized_included_tps"] * m["window_s"] - m["outcomes"]["finalized_reverted"]
             - m["outcomes"]["finalized_status_unknown"])
+
+    def test_no_receipts_is_not_the_same_as_skipping_the_pass(self):
+        obs = types.SimpleNamespace(lock=threading.Lock(), samples=[], exited=[], errors=[], heads=[], blocks={
+            1: dict(seen=W0, finalized=W0 + 1, hashes=["other", "0xabc"]),
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "submit-log.csv"
+            log.write_text(f"hash,submit_us,method\n0xabc,{int(W0 * 1e6)},SpotBatch\n")
+            m = observer.window_metrics(obs, log, REPORT, 1000, 5, 0, 50000, receipts={}, orderbook_size=8)
+        self.assertEqual(m["finalized_included_tps"], 0.2)
+        self.assertEqual(m["finalized_basis"], "successful")
+        self.assertEqual(m["finalized_tps"], 0)
+        self.assertEqual(m["outcomes"]["finalized_status_unknown"], 1)
+        self.assertIsNone(m["submit_to_receipt_s"]["p50"])
+        self.assertIsNone(m["submit_to_finalized_s"]["p50"])
+        self.assertEqual(m["per_type"]["SpotBatch"]["finalized_successful"], 0)
+        self.assertEqual(m["orderbook"]["actions_finalized_successful"], 0)
+        self.assertTrue(m["invalid_reasons"])
+
+    def test_agreement_requires_four_valid_matching_responses_at_the_right_heights(self):
+        obs = types.SimpleNamespace(lock=threading.Lock(), blocks={1: dict(finalized=W0)})
+        urls = ["a", "b", "c", "d"]
+        digest = "0x" + "21" * 32
+
+        def check(reply, head_hash=lambda _: digest):
+            def read(url, method, params):
+                if params[0] == "finalized":
+                    return dict(number="0x1", hash=head_hash(url))
+                if reply is None:
+                    raise RuntimeError("same error")
+                return reply(url)
+
+            with mock.patch.object(observer, "rpc", read), mock.patch.object(observer, "RPC_URLS", urls):
+                return observer.agreement(obs, W0, W0 + 1)
+
+        self.assertFalse(check(None)["agree"])
+        self.assertFalse(check(lambda u: dict(number="0x1", hash=None))["agree"])
+        self.assertFalse(check(lambda u: dict(number="0x2", hash=digest))["agree"])
+        self.assertFalse(check(lambda u: dict(number="0x1", hash="0x" + "23" * 32 if u == "a" else digest))["agree"])
+        self.assertTrue(check(lambda u: dict(number="0x1", hash=digest))["agree"])
+        self.assertFalse(check(lambda u: dict(number="0x1", hash=digest),
+                               lambda u: digest if u == "a" else "0x" + "23" * 32)["agree"])
+        self.assertFalse(check(lambda u: dict(number="0x1", hash=digest),
+                               lambda u: "0x" + "23" * 32)["agree"])
+        obs.blocks[1]["block_hash"] = "0x" + "25" * 32
+        self.assertFalse(check(lambda u: dict(number="0x1", hash=digest))["agree"])
+        obs.blocks[1]["block_hash"] = digest
+        urls[3] = urls[0]
+        self.assertFalse(check(lambda u: dict(number="0x1", hash=digest))["agree"])
 
     def test_one_receipt_pass_feeds_every_success_and_revert_count(self):
         # The post-drain receipt read is the run's only success/revert accounting: no second
@@ -287,10 +346,86 @@ class ObserverOutcomes(unittest.TestCase):
 
 
 class OrderBookMetrics(unittest.TestCase):
+    @staticmethod
+    def outcome(index, accepted, address=observer.SPOT_BOOK):
+        topic = observer.ACTION_ACCEPTED_TOPIC if accepted else observer.ACTION_REJECTED_TOPIC
+        data = f"0x{1:064x}{2:064x}{index + 1:064x}" + ("" if accepted else "00" * 32)
+        return dict(address=address, data=data,
+                    topics=[topic, f"0x{index + 1:032x}{0:032x}", f"0x{index:064x}", f"0x{3:064x}"])
+
+    def test_observer_failure_preserves_previous_result_for_all_diesis_mixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            (target / "release").mkdir(parents=True)
+            metadata = shlex.quote(json.dumps({"target_directory": str(target)}))
+            for filename, script in {
+                "cargo": f'printf "%s\\n" {metadata}',
+                "curl": """echo '{"result":"0x1"}'""",
+                "target/release/evm-benchmark": 'exit 0',
+                "python3": (
+                    'case "$1" in\n'
+                    '  */diesis-observer.py) exit 19 ;;\n'
+                    '  */fleet.py) exit 0 ;;\n'
+                    'esac\n'
+                    f'exec {shlex.quote(sys.executable)} "$@"'
+                ),
+            }.items():
+                cmd = root / filename
+                cmd.write_text("#!/bin/sh\n" + script + "\n")
+                cmd.chmod(0o755)
+            previous = root / "previous"
+            previous.mkdir()
+            (root / "latest").symlink_to(previous)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", DIESIS_FLEET="external",
+                       BENCH_BLOCK_ADVANCE_TIMEOUT_SECS="0", BENCH_RESULTS_BASE=str(root),
+                       BENCH_DIESIS_OBSERVE="true", BENCH_PROMETHEUS_CAPTURE="false",
+                       DIESIS_RPC="http://127.0.0.1:1", DIESIS_CHAIN_ID="19803")
+            for mix in ("default", "orderbook-batch", "orderbook-batch-seeded"):
+                run = subprocess.run(
+                    ["bash", str(ROOT / "bench-targets/scripts/bench.sh"), "--chain", "diesis",
+                     "--mode", "sustained", "--mix", mix, "--out", str(root / mix)],
+                    env=env, capture_output=True, text=True, timeout=12,
+                )
+                self.assertEqual(run.returncode, 19, run.stdout + run.stderr)
+                self.assertEqual((root / "latest").resolve(), previous)
+
+    def test_batch_taker_requires_two_distinct_fills_per_accepted_order(self):
+        oid = f"0x{1:064x}"
+        accepted = self.outcome(0, True)
+        def fill(maker):
+            return dict(address=observer.SPOT_BOOK,
+                        topics=[observer.TRADE_FILL_TOPIC, f"0x{3:064x}", "0x" + maker * 64, oid])
+
+        def measure(*fills):
+            raw = [dict(transactionHash="take", blockHash="0xabc", status="0x1", gasUsed="0x1",
+                        logs=[accepted, *fills])]
+            with self.assertRaises(ValueError):
+                observer.parse_receipts(raw, orderbook=True, block_hash="0xdef")
+            parsed = observer.parse_receipts(raw, orderbook=True, block_hash="0xabc")
+            return observer.orderbook_metrics(["take"], {"take": "SpotBatchTake"}, parsed, 1, 1, 1)
+
+        self.assertEqual(measure(fill("a"), fill("b"))["actions_accepted"], 1)
+        for bad in [measure(), measure(fill("a")), measure(fill("a"), fill("a"))]:
+            self.assertEqual(bad["actions_accepted"], 0)
+            self.assertEqual(bad["finalized_transactions_with_unknown_outcomes"], 1)
+        accepted["topics"][1] = self.outcome(1, True)["topics"][1]
+        self.assertEqual(measure(fill("a"), fill("b"))["actions_accepted"], 0)
+        accepted = self.outcome(0, True)
+        accepted["data"] = "0x"
+        self.assertEqual(measure(fill("a"), fill("b"))["actions_accepted"], 0)
+
+    def test_rejected_placement_and_following_cancel_do_not_count_as_success(self):
+        receipts = {h: dict(status=1, action_outcomes={0: False}) for h in ("place", "cancel")}
+        methods = dict.fromkeys(receipts, "SpotBatch")
+        metrics = observer.orderbook_metrics(["place", "cancel"], methods, receipts, 2, 1, 1)
+        self.assertEqual(metrics["actions_rpc_accepted"], 2)
+        self.assertEqual(metrics["actions_executed"], 2)
+        self.assertEqual(metrics["actions_rejected"], 2)
+        self.assertEqual(metrics["finalized_actions_per_second"], 0)
+
     def test_batch_counts_only_finalized_benchmark_receipt_outcomes(self):
-        def log(index, accepted, address=observer.SPOT_BOOK):
-            topic = observer.ACTION_ACCEPTED_TOPIC if accepted else observer.ACTION_REJECTED_TOPIC
-            return dict(address=address, topics=[topic, "0x01", hex(index), "0x02"])
+        log = self.outcome
 
         def receipt(h, status, logs=()):
             return dict(transactionHash=h, status=hex(status), gasUsed="0x5208", logs=logs)
@@ -309,6 +444,8 @@ class OrderBookMetrics(unittest.TestCase):
         )
         self.assertEqual(metrics, dict(
             actions_offered=20, actions_accepted=1, actions_rejected=1,
+            actions_rpc_accepted=12, actions_executed=4, actions_successful=3,
+            actions_failed=1, actions_finalized_successful=1,
             finalized_actions_per_second=0.2, finalized_transactions_per_second=1,
             finalized_transactions_with_unknown_outcomes=3, finalized_reverted_batches=1,
         ))
@@ -340,6 +477,8 @@ class OrderBookMetrics(unittest.TestCase):
         self.assertEqual(metrics["actions_accepted"], 1)
         self.assertEqual(metrics["actions_rejected"], 1)
         self.assertEqual(metrics["finalized_actions_per_second"], 1 / 3)
+        self.assertEqual(updated["finalized_tps"], 1 / 3)
+        self.assertNotIn("unknown", updated["per_type"])
         self.assertEqual(metrics["finalized_transactions_per_second"], 2 / 3)
 
 
