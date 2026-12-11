@@ -100,6 +100,8 @@ DEFAULT_OUTCOME_RULE = "bls-only"
 BLS_ONLY_EPOCH_ZERO = "epoch-zero-4v-bls-only.calldata"
 BLS_ONLY_PACKING_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing.calldata"
 BLS_ONLY_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing-carry.calldata"
+HYBRID_PACKING_EPOCH_ZERO = "epoch-zero-4v-packing.calldata"
+HYBRID_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-packing-carry.calldata"
 OUTCOME_RULE_KEYS = ("DIESIS_DEV_OUTCOME_SIGNATURE_RULE", "DIESIS_EPOCH_ZERO_CALLDATA_FILE")
 
 
@@ -293,18 +295,12 @@ def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=Fal
     if packing_carry:
         if not packing:
             raise SystemExit("DIESIS_DEV_EXECUTOR_PACKING_CARRY=true requires DIESIS_DEV_EXECUTOR_PACKING=true")
-        if rule == "hybrid":
-            raise SystemExit("DIESIS_DEV_EXECUTOR_PACKING_CARRY=true requires BENCH_DIESIS_OUTCOME_RULE=bls-only "
-                             "because no hybrid packing-carry epoch-zero artifact exists")
-        artifact = BLS_ONLY_PACKING_CARRY_EPOCH_ZERO
+        artifact = HYBRID_PACKING_CARRY_EPOCH_ZERO if rule == "hybrid" else BLS_ONLY_PACKING_CARRY_EPOCH_ZERO
         if not (epoch / artifact).is_file():
             raise SystemExit(f"DIESIS_DEV_EXECUTOR_PACKING_CARRY=true requires a Diesis checkout with {artifact}. "
                              f"This checkout is missing {epoch / artifact}")
     elif packing:
-        if rule == "hybrid":
-            raise SystemExit("DIESIS_DEV_EXECUTOR_PACKING=true requires BENCH_DIESIS_OUTCOME_RULE=bls-only "
-                             "because no hybrid packing epoch-zero artifact exists")
-        artifact = BLS_ONLY_PACKING_EPOCH_ZERO
+        artifact = HYBRID_PACKING_EPOCH_ZERO if rule == "hybrid" else BLS_ONLY_PACKING_EPOCH_ZERO
         if not (epoch / artifact).is_file():
             raise SystemExit(f"DIESIS_DEV_EXECUTOR_PACKING=true requires a Diesis checkout with {artifact}. "
                              f"This checkout is missing {epoch / artifact}")
@@ -313,7 +309,7 @@ def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=Fal
             raise SystemExit(f"{repo} predates the genesis outcome rule control; unset BENCH_DIESIS_OUTCOME_RULE")
         return {}, None
     env = {"DIESIS_DEV_OUTCOME_SIGNATURE_RULE": rule}
-    if rule == "bls-only":
+    if rule == "bls-only" or packing or packing_carry:
         env["DIESIS_EPOCH_ZERO_CALLDATA_FILE"] = f"/etc/diesis/epoch/{artifact}"
     return env, rule
 

@@ -645,10 +645,24 @@ class FleetPacking(unittest.TestCase):
             with self.subTest(packing=packing):
                 self.assert_calldata(self.render(packing), "epoch-zero-4v-bls-only.calldata")
 
-    def test_hybrid_packing_fails_before_compose(self):
-        with self.assertRaisesRegex(SystemExit, "no hybrid packing epoch-zero artifact"):
+    def test_hybrid_packing_selects_or_requires_artifact(self):
+        with self.assertRaisesRegex(SystemExit, r"missing .*epoch-zero-4v-packing\.calldata"):
             self.render("true", "hybrid")
         self.sh.assert_not_called()
+
+        artifact = "epoch-zero-4v-packing.calldata"
+        (self.epoch / artifact).write_text("0x01\n")
+        self.assert_calldata(self.render("true", "hybrid"), artifact)
+
+        carry_artifact = "epoch-zero-4v-packing-carry.calldata"
+        with self.assertRaisesRegex(SystemExit, r"missing .*epoch-zero-4v-packing-carry\.calldata"):
+            fleet.outcome_rule_env(self.repo, {"BENCH_DIESIS_OUTCOME_RULE": "hybrid"},
+                                   packing=True, packing_carry=True)
+        (self.epoch / carry_artifact).write_text("0x01\n")
+        env, rule = fleet.outcome_rule_env(self.repo, {"BENCH_DIESIS_OUTCOME_RULE": "hybrid"},
+                                           packing=True, packing_carry=True)
+        self.assertEqual(rule, "hybrid")
+        self.assertEqual(env["DIESIS_EPOCH_ZERO_CALLDATA_FILE"], f"/etc/diesis/epoch/{carry_artifact}")
 
 
 class AB(unittest.TestCase):
