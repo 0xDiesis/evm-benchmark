@@ -13,7 +13,7 @@ writes <run-dir>/diesis-metrics.json.
 
 The measured window is [load start + --warmup, load start + --warmup + --window], with load
 start = the first submission in the submit log (wall clock, same host). Primary metrics:
-finalized TPS, submit->finalized and submit->receipt p50/p95/p99 over every transaction
+finalized TPS, submit->finalized and submit->receipt p50/p90/p95/p99 over every transaction
 submitted inside the window (one never included or finalized by the end of the drain counts
 as infinite, so a percentile that lands on it is null and `unfinalized_share` says how many).
 Secondary: latest->finalized, block interval, rounds/block, selected-owner hold and MPT
@@ -239,16 +239,17 @@ def quantile(p, q):
                  and 'phase="quorum_wait"' in labels and f'quantile="{q}"' in labels), None)
 
 
-def pct(values, p):
+def spread(values, ps=(50, 90, 95, 99)):
+    """Compute all nearest ranks in one sort. Unfinished observations retain their rank."""
     ordered = sorted(values)
-    if not ordered:
-        return None
-    value = ordered[max(0, -(-len(ordered) * p // 100) - 1)]
-    return None if value == INF else value
 
+    def percentile(p):
+        if not ordered:
+            return None
+        value = ordered[max(0, (len(ordered) * p + 99) // 100 - 1)]
+        return None if value == INF else value
 
-def spread(values, ps=(50, 95, 99)):
-    return {f"p{p}": pct(values, p) for p in ps} | dict(n=len(values))
+    return {f"p{p}": percentile(p) for p in ps} | dict(n=len(ordered))
 
 
 def slope(points):
@@ -625,7 +626,7 @@ def window_metrics(obs, submit_log, report, target_tps, duration, warmup, pool_c
     r["latest_to_finalized_s"] = spread(lag)
     ordered = sorted(in_window, key=lambda b: b["seen"])
     intervals = [(y["seen"] - x["seen"]) * 1000 for x, y in zip(ordered, ordered[1:])]
-    r["block_interval_ms"] = spread(intervals, (50, 99)) | dict(mean=window * 1000 / len(in_window) if in_window else None)
+    r["block_interval_ms"] = spread(intervals) | dict(mean=window * 1000 / len(in_window) if in_window else None)
     r["empty_block_share"] = sum(1 for b in in_window if not txs(b)) / len(in_window) if in_window else None
     r["largest_block_txs"] = max((txs(b) for b in in_window), default=None)
     with obs.lock:
@@ -1017,12 +1018,13 @@ def print_summary(m):
     if o.get("finalized_reverted") is not None:
         print(f"  Finalized outcomes:     successful {o['finalized_successful']}  reverted {o['finalized_reverted']}  "
               f"status unknown {o['finalized_status_unknown']}  (included TPS {m['finalized_included_tps']:.1f})")
-    print(f"  Submit->finalized s:    p50 {fmt(f['p50'])}  p95 {fmt(f['p95'])}  p99 {fmt(f['p99'])}  "
+    print(f"  Submit->finalized s:    p50 {fmt(f['p50'])}  p90 {fmt(f.get('p90'))}  p95 {fmt(f['p95'])}  p99 {fmt(f['p99'])}  "
           f"(unfinalized {fmt(m['unfinalized_share'])})")
-    print(f"  Submit->receipt s:      p50 {fmt(rc['p50'])}  p95 {fmt(rc['p95'])}  p99 {fmt(rc['p99'])}")
+    print(f"  Submit->receipt s:      p50 {fmt(rc['p50'])}  p90 {fmt(rc.get('p90'))}  p95 {fmt(rc['p95'])}  p99 {fmt(rc['p99'])}")
     print(f"  Latest->finalized s:    p50 {fmt(m['latest_to_finalized_s']['p50'])}  "
           f"p99 {fmt(m['latest_to_finalized_s']['p99'])}")
-    print(f"  Block interval ms:      p50 {fmt(m['block_interval_ms']['p50'])}  p99 {fmt(m['block_interval_ms']['p99'])}")
+    iv = m["block_interval_ms"]
+    print(f"  Block interval ms:      p50 {fmt(iv['p50'])}  p90 {fmt(iv.get('p90'))}  p99 {fmt(iv['p99'])}")
     print(f"  Per block (median):     tx {fmt(pb.get('tx_per_block'))}  rounds {fmt(pb.get('rounds_per_block'))}  "
           f"hold {fmt(pb.get('hold_ms_per_block'))} ms  quorum {fmt(pb.get('quorum_wait_ms_per_block'))} ms")
     print(f"  CPU ms/tx (median node): {fmt((m.get('cpu_s_per_tx_median') or 0) * 1000 or None)}  "

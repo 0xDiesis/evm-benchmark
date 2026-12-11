@@ -92,6 +92,12 @@ class ObserverMetrics(unittest.TestCase):
         m = self.metrics()
         self.assertAlmostEqual(m["window_s"], 50)
         self.assertEqual(m["submit_to_receipt_s"]["p50"], 2.0)
+        s = judged.summary(m, 8)
+        for field, metric, expected in (("submit_to_receipt_s", "receipt_p90_s", 2.0),
+                                        ("submit_to_finalized_s", "finalized_p90_s", 3.0),
+                                        ("block_interval_ms", "interval_p90_ms", 500.0)):
+            self.assertEqual(s[field]["p90"], expected)
+            self.assertEqual(dict(ab.METRICS)[metric](m), expected)
         self.assertEqual(m["submit_to_finalized_s"]["p99"], 3.0)
         self.assertEqual(m["submit_to_finalized_s"]["n"], 91001)
         self.assertAlmostEqual(m["unfinalized_share"], 1 / 91001)
@@ -99,8 +105,15 @@ class ObserverMetrics(unittest.TestCase):
 
     def test_unfinalized_tail_reads_null(self):
         m = self.metrics(unfinalized_from=60)
+        self.assertIsNone(m["submit_to_finalized_s"]["p90"])
         self.assertIsNone(m["submit_to_finalized_s"]["p99"])
         self.assertGreater(m["unfinalized_share"], 0.3)
+
+    def test_latency_nearest_rank_includes_unfinished_submissions(self):
+        values = [observer.INF, *range(9, 0, -1)]
+        self.assertEqual(observer.spread(values), dict(p50=5, p90=9, p95=None, p99=None, n=10))
+        self.assertIsNone(observer.spread([*values, observer.INF])["p90"])
+        self.assertEqual(observer.spread([]), dict(p50=None, p90=None, p95=None, p99=None, n=0))
 
     def test_per_block_attribution(self):
         m = self.metrics()

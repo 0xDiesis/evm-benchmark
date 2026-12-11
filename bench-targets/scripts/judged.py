@@ -21,7 +21,7 @@ and the configured limit, and no load is offered. Otherwise bench.sh drives --wa
 seconds of sustained load at --rate against the running fleet (DIESIS_FLEET=external, routed
 through the fixture's port block) and the observer measures the window. The fleet is stopped
 afterwards. Results: $BENCH_RESULTS_BASE/judged/<stamp>-<tag>-<profile>-<rate>/judged.json and
-judged.md, reporting finalized TPS, submit->finalized p50/p95/p99, block interval p50/p99,
+judged.md, reporting finalized TPS, submit->finalized p50/p90/p95/p99, block interval p50/p90/p95/p99,
 per-container CPU (cores) and peak memory, validator agreement, and host load. A window whose
 1-minute host load exceeded --max-load is marked functional-only. Judged runs run alone: the fleet
 starts only while no other Diesis fleet runs (fleet.py waits), each validator's cpuset is recorded,
@@ -120,10 +120,10 @@ def summary(m, max_load):
         finalized_tps=m["finalized_tps"], attempted_tps=m["attempted_tps"],
         finalized_basis=m.get("finalized_basis", "included"), finalized_included_tps=m.get("finalized_included_tps"),
         outcomes=m.get("outcomes"), reverted_share=m.get("reverted_share"), per_type=m.get("per_type"),
-        submit_to_finalized_s={k: f.get(k) for k in ("p50", "p95", "p99")},
-        submit_to_receipt_s={k: r.get(k) for k in ("p50", "p95", "p99")},
+        submit_to_finalized_s={k: f.get(k) for k in ("p50", "p90", "p95", "p99")},
+        submit_to_receipt_s={k: r.get(k) for k in ("p50", "p90", "p95", "p99")},
         unfinalized_share=m["unfinalized_share"],
-        block_interval_ms={k: iv.get(k) for k in ("p50", "p99")},
+        block_interval_ms={k: iv.get(k) for k in ("p50", "p90", "p95", "p99")},
         cpu_cores_nodes=m.get("cpu_cores_nodes"), peak_memory_bytes_nodes=m.get("peak_memory_bytes_nodes"),
         finalized_agreement=agree.get("agree"), agreement_heights=[h["height"] for h in agree.get("heights", [])],
         validator_exits=m.get("validator_exits"), generator_bound=m.get("generator_bound"),
@@ -154,7 +154,8 @@ def markdown(record):
             lines.append(f"- {node}: exit {info['exit_code']} (oom {info['oom_killed']}): {info['exit_reason']}")
     elif record["status"] == "measured":
         s = record["summary"]
-        fmt = lambda d: " / ".join("-" if v is None else f"{v:.2f}" for v in d.values())
+        def fmt(d):
+            return " / ".join("-" if d.get(k) is None else f"{d[k]:.2f}" for k in ("p50", "p90", "p95", "p99"))
         reasons = s.get("invalid_reasons") or []
         lines.append("- Validity: valid" if not reasons else "- Validity: **invalid**: " + "; ".join(reasons))
         fills = s.get("taker_fills")
@@ -164,9 +165,9 @@ def markdown(record):
         lines += [
             f"- Finalized TPS: {s['finalized_tps']:.1f} ({s.get('finalized_basis', 'included')} transactions; "
             f"attempted {s['attempted_tps']:.1f})",
-            f"- Submit→finalized p50/p95/p99 s: {fmt(s['submit_to_finalized_s'])} (unfinalized {s['unfinalized_share']:.3f})",
-            f"- Submit→receipt p50/p95/p99 s: {fmt(s['submit_to_receipt_s'])}",
-            f"- Block interval p50/p99 ms: {fmt(s['block_interval_ms'])}",
+            f"- Submit→finalized p50/p90/p95/p99 s: {fmt(s['submit_to_finalized_s'])} (unfinalized {s['unfinalized_share']:.3f})",
+            f"- Submit→receipt p50/p90/p95/p99 s: {fmt(s['submit_to_receipt_s'])}",
+            f"- Block interval p50/p90/p95/p99 ms: {fmt(s['block_interval_ms'])}",
             f"- CPU cores per validator: " + ", ".join(f"{k} {v:.2f}" for k, v in (s['cpu_cores_nodes'] or {}).items()),
             f"- Peak memory per validator: " + ", ".join(f"{k} {v / 2**30:.2f} GiB"
                                                           for k, v in (s['peak_memory_bytes_nodes'] or {}).items()),
