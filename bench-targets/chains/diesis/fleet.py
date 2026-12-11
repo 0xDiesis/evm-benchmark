@@ -675,8 +675,11 @@ def cmd_reset(_a):
 def cmd_up(_a):
     tag = os.environ.get("DIESIS_AGED_TAG")
     if tag:
-        manifest(tag)
-        start(aged_project(tag), tag)
+        saved = manifest(tag)
+        project = aged_project(tag)
+        start(project, tag)
+        if saved.get("finalized_hash"):
+            wait_for_aged_chain(project_ports(project), saved["height"], saved)
     else:
         start(fresh_project())
 
@@ -725,16 +728,89 @@ def harness_binary():
 
 
 def pool_pending(block):
+    """Count all subpools. Missing metrics cannot establish a drained validator."""
+    names = {f"reth_transaction_pool_{kind}_pool_transactions"
+             for kind in ("pending", "queued", "basefee", "blob")}
+    ports = block["metrics"]
+    if len(ports) != len(NODES) or len(set(ports)) != len(NODES):
+        raise SystemExit("Expected distinct pool metrics for four validators")
     total = []
-    for port in block["metrics"]:
+    for port in ports:
+        counts = {}
         with urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10) as response:
             for line in response.read().decode().splitlines():
-                if line.startswith("reth_transaction_pool_pending_pool_transactions "):
-                    total.append(float(line.split()[-1]))
+                key, _, value = line.partition(" ")
+                if key in names:
+                    if key in counts or not value.isdecimal():
+                        raise SystemExit(f"Invalid {key} metric on port {port}")
+                    counts[key] = int(value)
+        if counts.keys() != names:
+            raise SystemExit(f"Missing pool metrics on port {port}: {sorted(names - counts.keys())}")
+        total.append(sum(counts.values()))
     return total
 
 
+def aged_checkpoint(block, floor, saved=None):
+    """Bind the saved chain to a common, explicit finalized block and genesis."""
+    ports = block["rpc"]
+    if len(ports) != len(NODES) or len(set(ports)) != len(NODES) or floor < 1:
+        raise SystemExit("Expected four distinct validators and a positive aging height")
+
+    def read(port, tag):
+        row = rpc(port, "eth_getBlockByNumber", [tag, False])
+        if not row:
+            raise ValueError(f"Block {tag} unavailable on {port}")
+        height = int(row["number"], 16)
+        digest = row["hash"]
+        if (tag != "finalized" and height != int(tag, 16)) or not isinstance(digest, str) or not (
+                re.fullmatch(r"0x[0-9a-fA-F]{64}", digest) and int(digest, 16)):
+            raise SystemExit(f"Invalid block {tag} on {port}")
+        return height, digest.lower()
+
+    known = {}
+    if saved:
+        known = {0: saved["genesis_hash"].lower(), floor: saved["finalized_hash"].lower()}
+
+    def check(number, digest):
+        if known.setdefault(number, digest) != digest:
+            raise SystemExit(f"Divergent finalized hash at height {number}")
+
+    tips = [read(port, "finalized") for port in ports]
+    for tip in tips:
+        check(*tip)
+    height = min(number for number, _ in tips)
+    if height < floor:
+        return None
+    required = {0, height}
+    if saved:
+        required.add(floor)
+    for number in sorted(required):
+        for port in ports:
+            check(*read(port, hex(number)))
+    return dict(height=height, finalized_hash=known[height], genesis_hash=known[0])
+
+
+def wait_for_aged_chain(block, floor, saved=None, timeout=180):
+    deadline = time.monotonic() + timeout
+    last = "waiting for finalized readback"
+    while time.monotonic() < deadline:
+        try:
+            backlog = pool_pending(block)
+            last = f"pool counts {backlog}"
+            if not any(backlog):
+                checkpoint = aged_checkpoint(block, floor, saved)
+                if checkpoint:
+                    return checkpoint
+                last = f"waiting for finalized height {floor}"
+        except (OSError, ValueError, RuntimeError) as error:
+            last = str(error)
+        time.sleep(5)
+    raise SystemExit(f"Aged fleet did not drain and finalize: {last}")
+
+
 def cmd_age(a):
+    if min(a.blocks, a.rate, a.senders, a.max_minutes) <= 0:
+        raise SystemExit("Aging height, rate, senders and time limit must be positive")
     project = aged_project(a.tag)
     if manifest_path(a.tag).exists():
         raise SystemExit(f"Aged fleet {a.tag} exists")
@@ -799,13 +875,12 @@ def cmd_age(a):
                 gen.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 gen.kill()
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline and max(pool_pending(block) or [0]) > 0:
-        time.sleep(5)
+                gen.wait()
+    # Allow the last submitted batches to propagate before checking all pools.
     time.sleep(10)
-    record = dict(tag=a.tag, project=project, height=min(heights(block)), aging_rate=a.rate, senders=a.senders,
+    checkpoint = wait_for_aged_chain(block, a.blocks)
+    record = dict(tag=a.tag, project=project, **checkpoint, aging_rate=a.rate, senders=a.senders,
                   workload=a.workload, aging_seconds=time.time() - aging_started, aging_chunks=chunks,
-                  genesis_hash=rpc(block["rpc"][0], "eth_getBlockByNumber", ["0x0", False])["hash"],
                   created=time.time(), provenance=json.loads((out / "provenance.json").read_text()))
     stop_project(project)
     manifest_path(a.tag).write_text(json.dumps(record, indent=2) + "\n")

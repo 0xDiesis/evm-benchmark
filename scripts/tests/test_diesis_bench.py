@@ -706,6 +706,51 @@ class Fleet(unittest.TestCase):
         with self.assertRaises(SystemExit):
             fleet.aged_project("../x")
 
+    def test_aging_needs_all_four_pools_on_each_validator(self):
+        ports = dict(metrics=[1, 2, 3, 4])
+        def metrics(queued=0):
+            return io.BytesIO("".join(
+                f"reth_transaction_pool_{name}_pool_transactions {queued if name == 'queued' else 0}\n"
+                for name in ("pending", "queued", "basefee", "blob")
+            ).encode())
+        with mock.patch.object(fleet, "urlopen", side_effect=[metrics(), metrics(), metrics(2), metrics()]):
+            self.assertEqual(fleet.pool_pending(ports), [0, 0, 2, 0])
+        for data in (b"", b"reth_transaction_pool_pending_pool_transactions 0\n",
+                     metrics().getvalue() + b"reth_transaction_pool_pending_pool_transactions 0\n"):
+            with mock.patch.object(fleet, "urlopen", return_value=io.BytesIO(data)), self.assertRaises(SystemExit):
+                fleet.pool_pending(ports)
+
+    def test_timeout_does_not_turn_a_backlog_into_an_aged_fixture(self):
+        with mock.patch.object(fleet, "pool_pending", return_value=[0, 0, 1, 0]), \
+                mock.patch.object(fleet.time, "monotonic", side_effect=[0, 1, 181]), \
+                mock.patch.object(fleet.time, "sleep"), mock.patch.object(fleet, "aged_checkpoint") as read:
+            with self.assertRaisesRegex(SystemExit, "did not drain"):
+                fleet.wait_for_aged_chain({}, 5000)
+            read.assert_not_called()
+
+    def test_aged_restart_checks_saved_height_even_after_all_tips_advance(self):
+        block = dict(rpc=[1, 2, 3, 4])
+        start = 5000
+        def read(port, method, params):
+            self.assertEqual(method, "eth_getBlockByNumber")
+            number = start + port if params[0] == "finalized" else int(params[0], 16)
+            return dict(number=hex(number), hash=f"0x{number + 1:064x}")
+        with mock.patch.object(fleet, "rpc", side_effect=read):
+            self.assertIsNone(fleet.aged_checkpoint(block, 5002))
+            saved = fleet.aged_checkpoint(block, 5000)
+            self.assertEqual(saved["height"], 5001)
+            start = 5010
+            self.assertEqual(fleet.aged_checkpoint(block, saved["height"], saved)["height"], 5011)
+            for key in ("genesis_hash", "finalized_hash"):
+                with self.assertRaisesRegex(SystemExit, "Divergent finalized hash"):
+                    fleet.aged_checkpoint(block, saved["height"], saved | {key: "0x" + "aa" * 32})
+
+    def test_single_divergent_validator_stops_aging(self):
+        def read(port, method, params):
+            return dict(number="0x15", hash="0x" + ("aa" if port == 4 else "bb") * 32)
+        with mock.patch.object(fleet, "rpc", side_effect=read), self.assertRaisesRegex(SystemExit, "height 21"):
+            fleet.aged_checkpoint(dict(rpc=[1, 2, 3, 4]), 20)
+
     def test_outcome_rule_defaults_to_bls_only_with_its_epoch_zero_artifact(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
