@@ -27,6 +27,7 @@ DIESIS_TRACE_TX_SAMPLE, DIESIS_TRACE_MPT_VOTE_TIMELINE) are copied to <run-dir>/
   diesis-observer.py summary --metrics DIR/diesis-metrics.json
 """
 import argparse
+import copy
 import http.client
 import json
 import os
@@ -918,6 +919,59 @@ class LogCounts:
         return self.counts
 
 
+def pool_backlog():
+    """Max pending + queued + basefee + blob count on a validator, or unknown."""
+    if len(METRICS_URLS) != 4 or len({url.strip().rstrip("/") for url in METRICS_URLS if url.strip()}) != 4:
+        return None
+    names = {f"reth_transaction_pool_{kind}_pool_transactions" for kind in ("pending", "queued", "basefee", "blob")}
+    maximum = 0
+    for url in METRICS_URLS:
+        counts = {}
+        try:
+            with urlopen(url, timeout=5) as response:
+                for line in response.read().decode().splitlines():
+                    key, _, value = line.partition(" ")
+                    if key in names:
+                        if key in counts or not value.isdecimal():
+                            return None
+                        counts[key] = int(value)
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+        if counts.keys() != names:
+            return None
+        maximum = max(maximum, sum(counts.values()))
+    return maximum
+
+
+def drain_complete(blocks, end_height, pool):
+    """Include late nonempty blocks, without chasing empty blocks forever."""
+    return pool == 0 and bool(blocks) and all(
+        "seen" in b and ("finalized" in b or (n > end_height and not b.get("hashes")))
+        for n, b in blocks.items()
+    )
+
+
+def freeze_observations(obs, cutoff):
+    """Use one immutable population for the receipt pass, latency and agreement."""
+    obs.stop.set()
+    with obs.lock:
+        frozen = copy.copy(obs)
+        frozen.blocks = {}
+        for n, block in obs.blocks.items():
+            if block.get("seen", INF) > cutoff:
+                continue
+            row = dict(block)
+            for key in ("finalized", "all4"):
+                if row.get(key, 0) > cutoff:
+                    del row[key]
+            frozen.blocks[n] = row
+        frozen.heads = [row for row in obs.heads if row[0] <= cutoff]
+        frozen.samples = [row for row in obs.samples if row[0] <= cutoff]
+        frozen.errors = list(obs.errors)
+        frozen.exited = list(obs.exited)
+    return frozen
+
+
 def watch(a):
     obs = Observer()
     logs = LogCounts(obs.containers, a.run_dir)
@@ -932,25 +986,20 @@ def watch(a):
     with obs.lock:
         end_height = max(obs.blocks) if obs.blocks else 0
     pool = None
+    drained = False
     deadline = time.monotonic() + a.drain
     while time.monotonic() < deadline:
-        with obs.lock:
-            pending = [n for n, b in obs.blocks.items() if n <= end_height and "finalized" not in b]
-        pool = None
-        try:
-            vals = []
-            for murl in METRICS_URLS:
-                try:
-                    vals.append(gauge(scrape(murl), "reth_transaction_pool_pending_pool_transactions"))
-                except Exception:
-                    continue
-            if vals:
-                pool = max(vals)
-        except Exception:
-            pass
-        if not pending and pool == 0:
+        pool = pool_backlog()
+        if time.monotonic() >= deadline:
+            pool = None
             break
-        time.sleep(2)
+        with obs.lock:
+            drained = drain_complete(obs.blocks, end_height, pool)
+        if drained:
+            break
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
+    cutoff = min(time.time(), load_end + a.drain)
+    obs = freeze_observations(obs, cutoff)
     report = json.loads((a.run_dir / "report.json").read_text())
     rows = read_submit_log(a.run_dir / "submit-log.csv")
     load_start = min(t for _, t, _ in rows) if rows else time.time()
@@ -971,7 +1020,8 @@ def watch(a):
     if metrics["accepted"] != len(rows) or metrics["accepted"] + metrics["rejected"] != metrics["attempted"]:
         metrics["invalid_reasons"].append("generator submission counts disagree with the submit log")
     metrics["receipt_errors"] = receipt_errors[:20]
-    metrics["drain_s"] = time.time() - load_end
+    metrics["drain_s"] = cutoff - load_end
+    metrics["drain_complete"] = drained
     metrics["finalized_agreement"] = agreement(obs, metrics["window_start"], metrics["window_end"])
     if metrics["finalized_agreement"].get("agree") is not True:
         metrics["invalid_reasons"].append("four-validator finalized agreement could not be established")
@@ -985,7 +1035,6 @@ def watch(a):
         kept = file_timeline(name, a.run_dir / f"timeline-{name}.log", obs.started)
         metrics["timeline_source"][name] = "stdout" if kept is None else f"file ({kept} lines)"
     metrics["timeline_sampled_txs_in_blocks"] = sampled_tx_blocks(obs, a.run_dir)
-    obs.stop.set()
     (a.run_dir / "diesis-metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     if not a.keep_raw:
         (a.run_dir / "submit-log.csv").unlink(missing_ok=True)

@@ -379,6 +379,8 @@ first submission in the submit log; the observer and generator share the host cl
 | `latest_to_finalized_s` | Per block in the window, finalized time minus first-seen time, weighted by transactions |
 | `committed_tps`, `all_four_latest_tps` | Same as finalized TPS, by node 1 first-seen time and by the time all four reached the height (the Nov 8-9 basis) |
 | `block_interval_ms` p50/p90/p95/p99 | Consecutive first-seen times on node 1, quantized to about 10 ms |
+| `drain_s`, `drain_complete` | Time after load stops until the observer freezes the sample, excluding receipt collection. Early completion requires all four validators to report empty pending, queued, basefee, and blob pools and all observed transaction blocks to finalize. |
+| `pool_pending_after_drain` | Largest combined subpool count on a validator at the last drain check. Missing or incomplete readings give `null`. |
 | `per_block_median` | Window deltas of each validator's Prometheus, median of four: tx/block, interval, `rounds_per_block` (Δ`consensus_current_round` ÷ Δblocks), selected-owner hold ms/block, MPT quorum wait ms/block. Bounds are the 5 s samples nearest the window edges (`bounds_s`) |
 | `hold_ms_per_block_5s`, `quorum_wait_ms_per_block_5s` | p50/p90/p95/p99 over the window's 5 s intervals on node 1 of the per-block mean |
 | `quorum_wait_ms_exporter` | The exporter's rolling per-certification quantiles, median over the window |

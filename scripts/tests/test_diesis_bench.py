@@ -177,6 +177,46 @@ class ObserverMetrics(unittest.TestCase):
         self.assertNotIn(("reth_other", ""), parsed)
         self.assertEqual(observer.quantile(parsed, "0.5"), 9.5)
 
+    def test_observer_drain_needs_every_validator_and_subpool(self):
+        names = ("pending", "queued", "basefee", "blob")
+
+        def metrics(busy=None):
+            return io.BytesIO("".join(
+                f"reth_transaction_pool_{kind}_pool_transactions {3 if kind == busy else 0}\n"
+                for kind in names
+            ).encode())
+
+        with mock.patch.object(observer, "METRICS_URLS", ["a", "b", "c", "d"]):
+            for kind in (*names, None):
+                with mock.patch.object(observer, "urlopen", side_effect=[metrics(), metrics(), metrics(kind), metrics()]):
+                    self.assertEqual(observer.pool_backlog(), 3 if kind else 0)
+            for bad in (OSError(), io.BytesIO(b""), io.BytesIO(b"reth_transaction_pool_pending_pool_transactions 0\n"),
+                        io.BytesIO(metrics().getvalue() + b"reth_transaction_pool_queued_pool_transactions 0\n")):
+                with mock.patch.object(observer, "urlopen", side_effect=[metrics(), metrics(), bad, metrics()]):
+                    self.assertIsNone(observer.pool_backlog())
+        with mock.patch.object(observer, "METRICS_URLS", ["a", "b", "c", "c/"]):
+            self.assertIsNone(observer.pool_backlog())
+
+    def test_drain_waits_for_transactions_included_after_load_stops(self):
+        blocks = {2: dict(seen=1, finalized=2, hashes=["a"]), 3: dict(seen=3, hashes=["b"])}
+        self.assertFalse(observer.drain_complete(blocks, 2, 0))
+        blocks[3]["finalized"] = 4
+        blocks[4] = dict(seen=4, hashes=[])  # Empty blocks can keep arriving.
+        self.assertFalse(observer.drain_complete(blocks, 2, None))
+        self.assertFalse(observer.drain_complete(blocks, 2, 1))
+        self.assertTrue(observer.drain_complete(blocks, 2, 0))
+        blocks[5] = dict(finalized=5)  # The block fetcher is still behind.
+        self.assertFalse(observer.drain_complete(blocks, 2, 0))
+
+    def test_receipt_fetch_cannot_extend_the_finality_cutoff(self):
+        obs = types.SimpleNamespace(lock=threading.Lock(), stop=threading.Event(), samples=[], heads=[],
+                                    blocks={1: dict(seen=1, finalized=2), 2: dict(seen=3, finalized=5),
+                                            3: dict(seen=6), 4: dict(seen=4)}, exited=[], errors=[])
+        frozen = observer.freeze_observations(obs, 4)
+        self.assertTrue(obs.stop.is_set())
+        obs.blocks[4]["finalized"] = 7
+        self.assertEqual(frozen.blocks, {1: dict(seen=1, finalized=2), 2: dict(seen=3), 4: dict(seen=4)})
+
 
 FILL = observer.TRADE_FILL_TOPIC
 
