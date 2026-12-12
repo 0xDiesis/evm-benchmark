@@ -202,16 +202,29 @@ Use `--orderbook-batch-size 1` for a single-action V2 control. The sender pool, 
 limits, and the generator's signing capacity can all limit delivery. The capped fleet
 profile allows 5,000 pending pool slots per account.
 
-Every cycle has five equal batches signed by one principal each. For each lane the
-generator selects a market with the judged 40/35/25 weights and a side. Two makers add
-one active lot each. A third places a deeper lot beyond the taker's price and cancels
-it by client order ID at the next nonce. The ID includes the maker's starting nonce,
-cycle, and lane. A failed placement cannot retarget the cancel to another cycle.
-An opposite two-lot fill-or-kill taker consumes active liquidity. All placements are
-post-only. The 320 makers and 80 takers rotate within their roles. Cross-sender execution
-order can vary, so rejections and temporary depth imbalances are possible. Each book
-starts with 64 active orders per side and no pre-seeded cancel targets. The signer queues
-bounded chunks and stops at the scheduled transaction count.
+For each lane of a rolling cycle, two post-only makers add one active order each.
+A third places a deeper order beyond the taker's price and cancels it by client order
+ID. The generator can overlap several deep orders, then drains the outstanding cancels.
+An opposite fill-or-kill taker consumes two maker orders. The sender pool is split
+between makers and takers. With 400 senders, 320 are makers and 80 are takers.
+Each market starts with at least 64 active orders per side. Wider batches can seed more.
+
+Only `orderbook-batch` limits replenishment by outstanding taker receipts. Each worker
+can advance up to four cycles plus one RPC batch, reserving a cycle for every four
+transactions in that batch, rounded up. A submission acknowledgement reserves space
+in this window. To free it, the worker reads `eth_getTransactionReceipt` and checks the
+transaction hash, mined block, successful status and accepted fill-or-kill actions
+against the signed batch. Compact logs must match the result commitment. Each taker
+needs two distinct maker fills that consume its entire quantity. A rejected, ambiguous or
+reverted taker, or an inconsistent receipt, stops that worker's replenishment.
+Pending receipts and transient read failures keep their place in the window. Only
+receipt reads are repeated while waiting. A rolling run that misses scheduled sends
+at the deadline is invalid. Seeded controls allow workers with only maker traffic.
+
+A mined receipt grants replenishment credit. Count finalized throughput separately
+with the observer. The local HTTP sink in `orderbook_throughput` simulates receipts
+and measures the signed actions received during the load window. Its rate measures
+the load generator's capacity.
 
 The default batch size of four needs up to 620 DXA2 bytes, four actions or cancels, three
 markets, eight fills, two price levels per taker, 1,792 radix writes, 1,528 storage

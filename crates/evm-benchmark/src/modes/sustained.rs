@@ -12,7 +12,7 @@ use crate::types::{
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -198,6 +198,24 @@ fn worker_submitters(config: &Config, workers: usize) -> Result<Vec<Arc<Submitte
             .map(Arc::new)
         })
         .collect()
+}
+
+/// A stalled rolling partition can miss scheduled sends without ever making
+/// a failing RPC call. Do not present the accepted prefix as a complete run.
+fn with_rolling_deadline(
+    validity: (bool, Option<String>),
+    mix: Mix,
+    deadline_aborted: u32,
+) -> (bool, Option<String>) {
+    if !matches!(mix, Mix::OrderBookBatch(_)) || deadline_aborted == 0 {
+        return validity;
+    }
+    let missed = format!("{deadline_aborted} scheduled rolling transactions missed the deadline");
+    let reason = match validity.1 {
+        Some(reason) => format!("{reason}; {missed}"),
+        None => missed,
+    };
+    (false, Some(reason))
 }
 
 /// Run sustained mode benchmark at target TPS for specified duration.
@@ -392,6 +410,7 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     ));
 
     // Spawn one lock-free worker task per disjoint signed pool partition.
+    let rolling_taker_gate = RollingTakerGate::for_mix(config.mix, &client, &read_url_strings);
     let rpc_batch_size = (config.rpc_batch_size as usize).max(1);
     let start = Instant::now();
     let mut handles = Vec::with_capacity(worker_pools.len());
@@ -401,6 +420,7 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         let sent_count = sent_count.clone();
         let error_count = error_count.clone();
         let metrics = metrics.clone();
+        let rolling_taker_gate = rolling_taker_gate.clone();
 
         let handle = tokio::spawn(async move {
             run_partitioned_worker(
@@ -416,6 +436,7 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
                 pool,
                 rpc_batch_size,
                 record_submit_log,
+                rolling_taker_gate,
             )
             .await
         });
@@ -521,11 +542,12 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     let stats = tracker.statistics();
     let submission_errors = merge_submission_error_summaries(merged_errors);
     let outcomes = tracker.outcome_counts();
-    let (valid, invalid_reason) = crate::types::with_revert_reason(
+    let validity = crate::types::with_revert_reason(
         benchmark_validity(attempted, sent, errors, confirmed, pending),
         outcomes,
     );
 
+    let (valid, invalid_reason) = with_rolling_deadline(validity, config.mix, deadline_aborted);
     let actual_tps = actual_tps(confirmed, total_duration);
 
     metrics.set_pending_transactions(pending as i64);
@@ -588,6 +610,9 @@ struct WorkerOutput {
     deadline_aborted: u32,
 }
 
+mod receipts;
+use receipts::{RollingTakerGate, poll_pending_taker_receipts};
+
 #[derive(Default)]
 struct WorkerAccounting {
     submit_log: Vec<(B256, u64, TransactionType)>,
@@ -596,17 +621,20 @@ struct WorkerAccounting {
     ambiguous_errors: u32,
     deadline_aborted: u32,
     blocked_senders: HashSet<Address>,
-    /// Set once any `SpotBatchTake` in this partition fails, is rejected, becomes ambiguous,
-    /// is skipped due to a blocked taker sender, or maker replenishment hits the unaccepted
-    /// taker skew cap. Halts further `SpotBatch` / `SpotBatchTake` dispatch so active orders
-    /// stay strictly within the validated `MAX_ACTIVE_ORDERS_PER_MARKET` bound.
+    /// Set once any `SpotBatchTake` in this rolling partition fails RPC, is rejected, becomes
+    /// ambiguous, is skipped due to a blocked taker sender, mines reverted (`status != 0x1`),
+    /// mines with rejected/invalid taker outcomes, or maker replenishment hits a taker-less stall.
     taker_halted: bool,
-    /// Accepted `SpotBatch` txs ahead of accepted `SpotBatchTake` txs in this partition.
-    unpaired_spot_batches: usize,
+    taker_halt_reason: Option<String>,
+    /// RPC-accepted `SpotBatchTake` transactions awaiting on-chain receipt confirmation.
+    pending_takers: VecDeque<SignedTxWithMetadata>,
+    /// Accepted `SpotBatch` txs not yet paired with an accepted `SpotBatchTake` in this partition.
+    unpaired_since_taker: usize,
 }
 
 const MAX_UNPAIRED_SPOT_BATCHES: usize = crate::generators::orderbook::MAX_ACTIVE_SKEW_CYCLES
     * crate::generators::orderbook::MAX_SPOT_BATCHES_PER_CYCLE;
+const TAKER_RECEIPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn is_spot_method(method: TransactionType) -> bool {
     matches!(
@@ -626,25 +654,135 @@ fn is_spot_batch_method(method: TransactionType) -> bool {
     )
 }
 
-/// Filter a worker batch before dispatch to preserve per-sender nonce integrity and
-/// taker-linked active-order bounds.
-fn filter_partition_batch(
+enum PreparedBatch {
+    Dispatch(Vec<SignedTxWithMetadata>),
+    Skip,
+    DeadlineExpired,
+}
+
+/// Filter and (for rolling workloads) receipt-gate a worker batch before dispatch to preserve
+/// per-sender nonce integrity and on-chain-confirmed active-order bounds.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_partition_batch(
     in_window: Vec<SignedTxWithMetadata>,
+    rpc_batch_size: usize,
+    rolling_taker_gate: Option<&RollingTakerGate>,
+    std_deadline: Instant,
+    next_url_idx: &mut usize,
     acct: &mut WorkerAccounting,
     attempted_count: &AtomicU32,
     error_count: &AtomicU32,
     metrics: &MetricsExporter,
-) -> Vec<SignedTxWithMetadata> {
+) -> PreparedBatch {
     let mut candidates = Vec::with_capacity(in_window.len());
     let mut skipped_blocked = 0u32;
     for tx in in_window {
         if acct.blocked_senders.contains(&tx.sender) {
             skipped_blocked += 1;
-            if tx.method == TransactionType::SpotBatchTake {
+            if rolling_taker_gate.is_some() && tx.method == TransactionType::SpotBatchTake {
                 acct.taker_halted = true;
+                acct.taker_halt_reason.get_or_insert_with(|| {
+                    "partition makers halted after taker failure or ambiguity".to_string()
+                });
             }
         } else {
             candidates.push(tx);
+        }
+    }
+
+    let record_blocked = |skipped: u32, acct: &mut WorkerAccounting| {
+        if skipped > 0 {
+            attempted_count.fetch_add(skipped, Ordering::Relaxed);
+            error_count.fetch_add(skipped, Ordering::Relaxed);
+            metrics.inc_transactions_failed(skipped as u64);
+            acct.errors.push(SubmissionErrorSummary::new(
+                "sender halted after rejected or ambiguous nonce",
+                skipped,
+            ));
+        }
+    };
+
+    let Some(gate) = rolling_taker_gate else {
+        // Non-rolling / seeded workloads: preserve sender nonce integrity only, never apply
+        // rolling active-order skew gating.
+        record_blocked(skipped_blocked, acct);
+        return if candidates.is_empty() {
+            PreparedBatch::Skip
+        } else {
+            PreparedBatch::Dispatch(candidates)
+        };
+    };
+
+    let cand_makers = candidates
+        .iter()
+        .filter(|tx| tx.method == TransactionType::SpotBatch)
+        .count();
+    let cand_takers = candidates
+        .iter()
+        .filter(|tx| tx.method == TransactionType::SpotBatchTake)
+        .count();
+    let max_cycles = crate::generators::orderbook::active_skew_cycles_cap(rpc_batch_size);
+    let periodic_poll_threshold = (crate::generators::orderbook::MAX_ACTIVE_SKEW_CYCLES / 2).max(1);
+
+    let needs_credit = |acct: &WorkerAccounting| -> bool {
+        if cand_makers == 0 {
+            return false;
+        }
+        if cand_takers == 0 && acct.pending_takers.is_empty() {
+            return acct.unpaired_since_taker.saturating_add(cand_makers)
+                > MAX_UNPAIRED_SPOT_BATCHES;
+        }
+        let new_pending = acct.pending_takers.len().saturating_add(cand_takers);
+        let new_unpaired = if cand_takers == 0 {
+            acct.unpaired_since_taker.saturating_add(cand_makers)
+        } else {
+            candidates
+                .iter()
+                .rev()
+                .take_while(|tx| tx.method != TransactionType::SpotBatchTake)
+                .filter(|tx| tx.method == TransactionType::SpotBatch)
+                .count()
+        };
+        let projected_cycles = new_pending.saturating_add(
+            new_unpaired.div_ceil(crate::generators::orderbook::MAX_SPOT_BATCHES_PER_CYCLE),
+        );
+        projected_cycles > max_cycles
+    };
+
+    // Poll pending taker receipts periodically (every MAX_ACTIVE_SKEW_CYCLES / 2 takers) or
+    // whenever this batch needs on-chain taker confirmation credit.
+    if !acct.taker_halted
+        && !acct.pending_takers.is_empty()
+        && (acct.pending_takers.len() >= periodic_poll_threshold || needs_credit(acct))
+        && poll_pending_taker_receipts(gate, acct, std_deadline, next_url_idx).await
+    {
+        record_blocked(skipped_blocked, acct);
+        acct.deadline_aborted = acct
+            .deadline_aborted
+            .saturating_add(candidates.len() as u32);
+        return PreparedBatch::DeadlineExpired;
+    }
+
+    // While pending takers have not yet confirmed on-chain and this batch would exceed the
+    // validated active-order skew cap, wait and re-poll until credit frees up, a receipt fails,
+    // or the measurement deadline expires.
+    while !acct.taker_halted && needs_credit(acct) && !acct.pending_takers.is_empty() {
+        let now = Instant::now();
+        if now >= std_deadline {
+            record_blocked(skipped_blocked, acct);
+            acct.deadline_aborted = acct
+                .deadline_aborted
+                .saturating_add(candidates.len() as u32);
+            return PreparedBatch::DeadlineExpired;
+        }
+        let wake = (now + TAKER_RECEIPT_POLL_INTERVAL).min(std_deadline);
+        tokio::time::sleep_until(wake.into()).await;
+        if poll_pending_taker_receipts(gate, acct, std_deadline, next_url_idx).await {
+            record_blocked(skipped_blocked, acct);
+            acct.deadline_aborted = acct
+                .deadline_aborted
+                .saturating_add(candidates.len() as u32);
+            return PreparedBatch::DeadlineExpired;
         }
     }
 
@@ -660,63 +798,43 @@ fn filter_partition_batch(
                 batch_txs.push(tx);
             }
         }
-    } else {
-        let cand_makers = candidates
-            .iter()
-            .filter(|tx| tx.method == TransactionType::SpotBatch)
-            .count();
-        let cand_takers = candidates
-            .iter()
-            .filter(|tx| tx.method == TransactionType::SpotBatchTake)
-            .count();
+    } else if needs_credit(acct) {
+        // Pending taker queue is empty yet makers exceed the skew cap (taker-less stall).
         let taker_credit =
             cand_takers.saturating_mul(crate::generators::orderbook::MAX_SPOT_BATCHES_PER_CYCLE);
-        let projected_unpaired = acct
-            .unpaired_spot_batches
-            .saturating_add(cand_makers)
-            .saturating_sub(taker_credit);
-
-        if cand_makers > 0 && projected_unpaired > MAX_UNPAIRED_SPOT_BATCHES {
-            let mut maker_budget = MAX_UNPAIRED_SPOT_BATCHES
-                .saturating_add(taker_credit)
-                .saturating_sub(acct.unpaired_spot_batches);
-            for tx in candidates {
-                if tx.method == TransactionType::SpotBatch {
-                    if maker_budget > 0 {
-                        maker_budget -= 1;
-                        batch_txs.push(tx);
-                    } else {
-                        skipped_taker_stall += 1;
-                    }
-                } else {
+        let mut maker_budget = MAX_UNPAIRED_SPOT_BATCHES
+            .saturating_add(taker_credit)
+            .saturating_sub(acct.unpaired_since_taker);
+        for tx in candidates {
+            if tx.method == TransactionType::SpotBatch {
+                if maker_budget > 0 {
+                    maker_budget -= 1;
                     batch_txs.push(tx);
+                } else {
+                    skipped_taker_stall += 1;
                 }
+            } else {
+                batch_txs.push(tx);
             }
-            // Halt subsequent spot-batch replenishment once the skew cap trips so skipped
-            // maker nonces can never cause later nonce gaps or unbounded active depth.
-            acct.taker_halted = true;
-        } else {
-            batch_txs = candidates;
         }
+        acct.taker_halted = true;
+        acct.taker_halt_reason
+            .get_or_insert_with(|| "partition makers halted after taker stall".to_string());
+    } else {
+        batch_txs = candidates;
     }
 
-    if skipped_blocked > 0 {
-        attempted_count.fetch_add(skipped_blocked, Ordering::Relaxed);
-        error_count.fetch_add(skipped_blocked, Ordering::Relaxed);
-        metrics.inc_transactions_failed(skipped_blocked as u64);
-        acct.errors.push(SubmissionErrorSummary::new(
-            "sender halted after rejected or ambiguous nonce",
-            skipped_blocked,
-        ));
-    }
+    record_blocked(skipped_blocked, acct);
     if skipped_taker_halted > 0 {
         attempted_count.fetch_add(skipped_taker_halted, Ordering::Relaxed);
         error_count.fetch_add(skipped_taker_halted, Ordering::Relaxed);
         metrics.inc_transactions_failed(skipped_taker_halted as u64);
-        acct.errors.push(SubmissionErrorSummary::new(
-            "partition makers halted after taker failure or ambiguity",
-            skipped_taker_halted,
-        ));
+        let reason = acct
+            .taker_halt_reason
+            .as_deref()
+            .unwrap_or("partition makers halted after taker failure or ambiguity");
+        acct.errors
+            .push(SubmissionErrorSummary::new(reason, skipped_taker_halted));
     }
     if skipped_taker_stall > 0 {
         attempted_count.fetch_add(skipped_taker_stall, Ordering::Relaxed);
@@ -728,7 +846,11 @@ fn filter_partition_batch(
         ));
     }
 
-    batch_txs
+    if batch_txs.is_empty() {
+        PreparedBatch::Skip
+    } else {
+        PreparedBatch::Dispatch(batch_txs)
+    }
 }
 
 /// Record outcomes from one single-tx or batched RPC dispatch.
@@ -746,6 +868,7 @@ fn record_partitioned_outcome(
     error_count: &AtomicU32,
     metrics: &MetricsExporter,
     record_submit_log: bool,
+    enforce_rolling_taker_gate: bool,
     acct: &mut WorkerAccounting,
 ) -> Result<bool> {
     let batch_len = batch_txs.len() as u32;
@@ -764,26 +887,6 @@ fn record_partitioned_outcome(
             let accepted = result.accepted_txs.len() as u32;
             let actual_submit_time = result.dispatched_at.unwrap_or(submit_time);
             let actual_submit_wall = result.dispatched_wall.unwrap_or(submit_wall);
-            let accepted_makers = result
-                .accepted_txs
-                .iter()
-                .filter(|tx| tx.method == TransactionType::SpotBatch)
-                .count();
-            let accepted_takers = result
-                .accepted_txs
-                .iter()
-                .filter(|tx| tx.method == TransactionType::SpotBatchTake)
-                .count();
-            if accepted_takers < expected_takers {
-                acct.taker_halted = true;
-            }
-            acct.unpaired_spot_batches = acct
-                .unpaired_spot_batches
-                .saturating_add(accepted_makers)
-                .saturating_sub(
-                    accepted_takers
-                        .saturating_mul(crate::generators::orderbook::MAX_SPOT_BATCHES_PER_CYCLE),
-                );
             if accepted > 0 {
                 if result
                     .accepted_txs
@@ -822,6 +925,26 @@ fn record_partitioned_outcome(
                 }
                 metrics.inc_transactions_submitted(accepted as u64);
                 sent_count.fetch_add(accepted, Ordering::Relaxed);
+            }
+            if enforce_rolling_taker_gate {
+                let mut accepted_takers = 0usize;
+                for tx in result.accepted_txs {
+                    match tx.method {
+                        TransactionType::SpotBatch => acct.unpaired_since_taker += 1,
+                        TransactionType::SpotBatchTake => {
+                            accepted_takers += 1;
+                            acct.unpaired_since_taker = 0;
+                            acct.pending_takers.push_back(tx);
+                        }
+                        _ => {}
+                    }
+                }
+                if accepted_takers != expected_takers {
+                    acct.taker_halted = true;
+                    acct.taker_halt_reason.get_or_insert_with(|| {
+                        "partition makers halted after taker failure or ambiguity".to_string()
+                    });
+                }
             }
             if !result.pool_full_txs.is_empty() {
                 acct.pool_full_errors = acct
@@ -868,8 +991,11 @@ fn record_partitioned_outcome(
                 acct.deadline_aborted = acct.deadline_aborted.saturating_add(*count);
                 acct.blocked_senders
                     .extend(batch_txs.iter().map(|(sender, _)| *sender));
-                if expected_takers > 0 {
+                if enforce_rolling_taker_gate && expected_takers > 0 {
                     acct.taker_halted = true;
+                    acct.taker_halt_reason.get_or_insert_with(|| {
+                        "partition makers halted after taker failure or ambiguity".to_string()
+                    });
                 }
                 acct.errors
                     .push(SubmissionErrorSummary::new(e.to_string(), *count));
@@ -882,8 +1008,11 @@ fn record_partitioned_outcome(
                 acct.ambiguous_errors = acct.ambiguous_errors.saturating_add(*count);
                 acct.blocked_senders
                     .extend(batch_txs.iter().map(|(sender, _)| *sender));
-                if expected_takers > 0 {
+                if enforce_rolling_taker_gate && expected_takers > 0 {
                     acct.taker_halted = true;
+                    acct.taker_halt_reason.get_or_insert_with(|| {
+                        "partition makers halted after taker failure or ambiguity".to_string()
+                    });
                 }
                 acct.errors
                     .push(SubmissionErrorSummary::new(e.to_string(), *count));
@@ -895,8 +1024,11 @@ fn record_partitioned_outcome(
                 error_count.fetch_add(batch_len, Ordering::Relaxed);
                 acct.blocked_senders
                     .extend(batch_txs.iter().map(|(sender, _)| *sender));
-                if expected_takers > 0 {
+                if enforce_rolling_taker_gate && expected_takers > 0 {
                     acct.taker_halted = true;
+                    acct.taker_halt_reason.get_or_insert_with(|| {
+                        "partition makers halted after taker failure or ambiguity".to_string()
+                    });
                 }
                 acct.errors
                     .push(SubmissionErrorSummary::new(e.to_string(), batch_len));
@@ -996,9 +1128,12 @@ async fn run_partitioned_worker(
     mut pool: SignedPool,
     rpc_batch_size: usize,
     record_submit_log: bool,
+    rolling_taker_gate: Option<RollingTakerGate>,
 ) -> Result<WorkerOutput> {
     let mut acct = WorkerAccounting::default();
     let batch_size = rpc_batch_size.max(1);
+    let enforce_rolling_taker_gate = rolling_taker_gate.is_some();
+    let mut next_receipt_url_idx = 0usize;
 
     let std_deadline = start + duration;
     let run_deadline = tokio::time::Instant::from_std(std_deadline);
@@ -1016,25 +1151,41 @@ async fn run_partitioned_worker(
             if offset >= duration {
                 break;
             }
+            if Instant::now() >= std_deadline {
+                acct.deadline_aborted = acct.deadline_aborted.saturating_add(1);
+                break;
+            }
+            let signed_tx = match prepare_partition_batch(
+                vec![signed_tx],
+                batch_size,
+                rolling_taker_gate.as_ref(),
+                std_deadline,
+                &mut next_receipt_url_idx,
+                &mut acct,
+                &attempted_count,
+                &error_count,
+                &metrics,
+            )
+            .await
+            {
+                PreparedBatch::Dispatch(mut v) => match v.pop() {
+                    Some(tx) => tx,
+                    None => continue,
+                },
+                PreparedBatch::Skip => continue,
+                PreparedBatch::DeadlineExpired => break,
+            };
+
+            // Read outstanding receipts during the gap between scheduled sends.
+            // Only dispatch at or after the original slot and within the same deadline.
             let scheduled = start + offset;
             if scheduled > Instant::now() {
-                tokio::time::sleep_until(scheduled.min(std_deadline).into()).await;
+                tokio::time::sleep_until(scheduled.into()).await;
             }
             if Instant::now() >= std_deadline {
                 acct.deadline_aborted = acct.deadline_aborted.saturating_add(1);
                 break;
             }
-            let mut filtered = filter_partition_batch(
-                vec![signed_tx],
-                &mut acct,
-                &attempted_count,
-                &error_count,
-                &metrics,
-            );
-            let Some(signed_tx) = filtered.pop() else {
-                continue;
-            };
-
             let tx_info = [(signed_tx.sender, signed_tx.method)];
             let submit_time = Instant::now();
             let submit_wall = SystemTime::now();
@@ -1052,6 +1203,7 @@ async fn run_partitioned_worker(
                 &error_count,
                 &metrics,
                 record_submit_log,
+                enforce_rolling_taker_gate,
                 &mut acct,
             )?;
             if expired {
@@ -1060,10 +1212,23 @@ async fn run_partitioned_worker(
         }
     } else {
         loop {
+            // A timeout can interrupt next_batch after it consumed only part
+            // of the batch. Snapshot the in-window count before that await.
+            let before = if enforce_rolling_taker_gate {
+                pool.remaining_in_window(duration, target_tps, dispatch_offset)
+            } else {
+                0
+            };
             let items =
                 match tokio::time::timeout_at(run_deadline, pool.next_batch(batch_size)).await {
                     Ok(res) => res?,
-                    Err(_) => break,
+                    Err(_) => {
+                        let after = pool.remaining_in_window(duration, target_tps, dispatch_offset);
+                        acct.deadline_aborted = acct
+                            .deadline_aborted
+                            .saturating_add(before.saturating_sub(after));
+                        break;
+                    }
                 };
             if items.is_empty() {
                 break;
@@ -1080,28 +1245,43 @@ async fn run_partitioned_worker(
             if in_window.is_empty() {
                 break;
             }
-            let scheduled = start + first_offset;
-            if scheduled > Instant::now() {
-                tokio::time::sleep_until(scheduled.min(std_deadline).into()).await;
-            }
             if Instant::now() >= std_deadline {
                 acct.deadline_aborted =
                     acct.deadline_aborted.saturating_add(in_window.len() as u32);
                 break;
             }
 
-            // Preserve sender nonce integrity and taker-linked active-order bounds.
-            let batch_txs = filter_partition_batch(
+            // Preserve sender nonce integrity and (in rolling mode) on-chain taker-confirmed
+            // active-order bounds.
+            let batch_txs = match prepare_partition_batch(
                 in_window,
+                batch_size,
+                rolling_taker_gate.as_ref(),
+                std_deadline,
+                &mut next_receipt_url_idx,
                 &mut acct,
                 &attempted_count,
                 &error_count,
                 &metrics,
-            );
-            if batch_txs.is_empty() {
-                continue;
-            }
+            )
+            .await
+            {
+                PreparedBatch::Dispatch(txs) => txs,
+                PreparedBatch::Skip => continue,
+                PreparedBatch::DeadlineExpired => break,
+            };
 
+            // Read outstanding receipts during the gap between scheduled sends.
+            // Only dispatch at or after the original slot and within the same deadline.
+            let scheduled = start + first_offset;
+            if scheduled > Instant::now() {
+                tokio::time::sleep_until(scheduled.into()).await;
+            }
+            if Instant::now() >= std_deadline {
+                acct.deadline_aborted =
+                    acct.deadline_aborted.saturating_add(batch_txs.len() as u32);
+                break;
+            }
             let batch_info: Vec<(Address, TransactionType)> =
                 batch_txs.iter().map(|tx| (tx.sender, tx.method)).collect();
             let submit_time = Instant::now();
@@ -1120,6 +1300,7 @@ async fn run_partitioned_worker(
                 &error_count,
                 &metrics,
                 record_submit_log,
+                enforce_rolling_taker_gate,
                 &mut acct,
             )?;
             if expired {
@@ -2447,6 +2628,7 @@ mod tests {
             SignedPool::ready(txs),
             4,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -2524,6 +2706,7 @@ mod tests {
             SignedPool::ready(txs),
             2,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -2571,6 +2754,7 @@ mod tests {
             SignedPool::ready(txs),
             2,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -2668,6 +2852,11 @@ mod tests {
             SignedPool::ready(txs),
             5,
             false,
+            Some(RollingTakerGate {
+                client: reqwest::Client::new(),
+                read_urls: vec![server.uri()],
+                expected_actions_per_take: 1,
+            }),
         )
         .await
         .unwrap();
@@ -2751,6 +2940,11 @@ mod tests {
                 SignedPool::ready(txs),
                 rpc_batch_size,
                 false,
+                Some(RollingTakerGate {
+                    client: reqwest::Client::new(),
+                    read_urls: vec![server.uri()],
+                    expected_actions_per_take: 1,
+                }),
             )
             .await
             .unwrap();
@@ -2778,5 +2972,276 @@ mod tests {
                 output.errors
             );
         }
+    }
+
+    #[tokio::test]
+    async fn seeded_five_worker_schedule_never_triggers_rolling_skew_gate() {
+        let server = MockServer::start().await;
+        // 5 workers on a seeded 5-role schedule: 4 maker-only workers with 25 SpotBatch txs each
+        // (> MAX_UNPAIRED_SPOT_BATCHES = 16) + 1 taker worker with 25 SpotBatchTake txs.
+        let mut all_txs = Vec::with_capacity(125);
+        for cycle in 0..25u64 {
+            for role in 0..5u64 {
+                let mut tx = sample_signed_tx(cycle + 1);
+                tx.sender = Address::with_last_byte((role as u8) + 0x20);
+                let index = cycle * 5 + role + 1;
+                tx.hash = B256::left_padding_from(&index.to_be_bytes());
+                tx.encoded = index.to_be_bytes().to_vec();
+                tx.method = if role == 4 {
+                    TransactionType::SpotBatchTake
+                } else {
+                    TransactionType::SpotBatch
+                };
+                all_txs.push(tx);
+            }
+        }
+        let by_raw: std::collections::HashMap<String, B256> = all_txs
+            .iter()
+            .map(|tx| (format!("0x{}", hex::encode(&tx.encoded)), tx.hash))
+            .collect();
+        let by_raw = Arc::new(by_raw);
+        let by_raw_mock = by_raw.clone();
+
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let items = body.as_array().expect("JSON-RPC batch array");
+                let resp: Vec<_> = items
+                    .iter()
+                    .map(|item| {
+                        let raw = item["params"][0].as_str().unwrap();
+                        let hash = by_raw_mock[raw];
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": item["id"],
+                            "result": format!("{:?}", hash)
+                        })
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(resp)
+            })
+            .mount(&server)
+            .await;
+
+        let pools = super::super::judged::partition_presigned_by_sender(all_txs, 5);
+        assert_eq!(pools.len(), 5);
+
+        let tracker = Arc::new(LatencyTracker::new());
+        let attempted = Arc::new(AtomicU32::new(0));
+        let sent = Arc::new(AtomicU32::new(0));
+        let errors = Arc::new(AtomicU32::new(0));
+        let metrics = test_metrics();
+        let start = Instant::now();
+
+        let mut handles = Vec::new();
+        for pool in pools {
+            handles.push(tokio::spawn(run_partitioned_worker(
+                make_submitter(&server.uri()),
+                tracker.clone(),
+                attempted.clone(),
+                sent.clone(),
+                errors.clone(),
+                metrics.clone(),
+                Duration::from_secs(5),
+                10_000.0,
+                start,
+                pool,
+                4,
+                false,
+                RollingTakerGate::for_mix(
+                    Mix::OrderBookBatchSeeded(1),
+                    &reqwest::Client::new(),
+                    &[server.uri()],
+                ),
+            )));
+        }
+        for handle in handles {
+            let output = handle.await.unwrap().unwrap();
+            assert!(
+                output.errors.is_empty(),
+                "unexpected errors: {:?}",
+                output.errors
+            );
+            assert_eq!(output.deadline_aborted, 0);
+        }
+
+        assert_eq!(attempted.load(Ordering::Acquire), 125);
+        assert_eq!(sent.load(Ordering::Acquire), 125);
+        assert_eq!(errors.load(Ordering::Acquire), 0);
+    }
+
+    #[derive(Clone, Copy)]
+    enum TakerResult {
+        Mined,
+        Pending,
+        Reverted,
+        Rejected,
+    }
+
+    #[tokio::test]
+    async fn partitioned_worker_waits_for_pending_taker_receipt_then_releases_credit() {
+        run_taker_case(TakerResult::Mined).await;
+    }
+
+    #[tokio::test]
+    async fn receipt_stall_aborts_only_unsent_transactions_and_invalidates_rolling_run() {
+        run_taker_case(TakerResult::Pending).await;
+    }
+
+    #[tokio::test]
+    async fn reverted_or_rejected_taker_stops_rolling_partition_without_resubmission() {
+        run_taker_case(TakerResult::Reverted).await;
+        run_taker_case(TakerResult::Rejected).await;
+    }
+
+    async fn run_taker_case(outcome: TakerResult) {
+        let server = MockServer::start().await;
+        // 8 cycles x 5 txs (4 SpotBatch + 1 SpotBatchTake per cycle) = 40 txs, rpc_batch=5.
+        // active_skew_cycles_cap(5) = 4 + 2 = 6 cycles; cycles 6..7 require on-chain receipt credit.
+        let mut txs = Vec::with_capacity(40);
+        for cycle in 0..8u64 {
+            for step in 0..5u64 {
+                let idx = cycle * 5 + step;
+                let mut tx = sample_signed_tx(cycle + 1);
+                tx.sender = Address::with_last_byte((step as u8) + 1);
+                tx.hash = B256::with_last_byte((idx as u8) + 1);
+                tx.encoded = (idx as u32 + 1).to_be_bytes().to_vec();
+                if step == 4 {
+                    tx = receipts::tests::signed_taker(cycle, 1);
+                } else {
+                    tx.method = TransactionType::SpotBatch;
+                }
+                txs.push(tx);
+            }
+        }
+        let by_raw: Arc<std::collections::HashMap<String, B256>> = Arc::new(
+            txs.iter()
+                .map(|tx| (format!("0x{}", hex::encode(&tx.encoded)), tx.hash))
+                .collect(),
+        );
+
+        let mut logs = receipts::tests::logs(txs[4].sender, 1);
+        if matches!(outcome, TakerResult::Rejected) {
+            logs.truncate(1);
+            let log = &mut logs[0];
+            log["topics"][0] =
+                serde_json::json!(crate::generators::orderbook_wire::ACTION_REJECTED_TOPIC);
+            log["data"] = serde_json::json!(format!(
+                "0x{:064x}{:064x}{:064x}{:064x}",
+                1,
+                U256::from_be_slice(txs[4].sender.as_slice()),
+                9,
+                0
+            ));
+        }
+        let receipt_polls = Arc::new(AtomicU32::new(0));
+        let polls = receipt_polls.clone();
+        let sent_hashes = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let observed = sent_hashes.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                use serde_json::{Value,json};
+                let items:Vec<Value> = serde_json::from_slice(&request.body).unwrap();
+                let read = items[0]["method"] == "eth_getTransactionReceipt";
+                // Let six cycles fill the outstanding window and force a re-poll at its cap.
+                let poll = if read {
+                    let n=polls.fetch_add(1,Ordering::Relaxed);
+                    if n >= 4 {assert_eq!(observed.lock().unwrap().len(),30);}
+                    n
+                } else {0};
+                let replies:Vec<_>=items.iter().rev().map(|item|{
+                    let result=if read {
+                        if poll<5 || matches!(outcome,TakerResult::Pending) {Value::Null}
+                        else {
+                            let status=if matches!(outcome,TakerResult::Reverted) {"0x0"} else {"0x1"};
+                            json!({"status":status,"transactionHash":item["params"][0],"blockNumber":"0x11","blockHash":B256::repeat_byte(0xab),"logs":logs})
+                        }
+                    } else {
+                        assert_eq!(item["method"],"eth_sendRawTransaction");
+                        let hash = by_raw[item["params"][0].as_str().unwrap()];
+                        assert!(observed.lock().unwrap().insert(hash),"duplicate send");
+                        json!(hash)
+                    };
+                    json!({"jsonrpc":"2.0","id":item["id"],"result":result})
+                }).collect();
+                ResponseTemplate::new(200).set_body_json(replies)
+            }).mount(&server).await;
+        let tracker = Arc::new(LatencyTracker::new());
+        let attempted = Arc::new(AtomicU32::new(0));
+        let sent = Arc::new(AtomicU32::new(0));
+        let errors = Arc::new(AtomicU32::new(0));
+        let output = run_partitioned_worker(
+            make_submitter(&server.uri()),
+            tracker,
+            attempted.clone(),
+            sent.clone(),
+            errors.clone(),
+            test_metrics(),
+            if matches!(outcome, TakerResult::Pending) {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            },
+            10_000.0,
+            Instant::now(),
+            SignedPool::ready(txs),
+            5,
+            false,
+            Some(RollingTakerGate {
+                client: reqwest::Client::new(),
+                read_urls: vec![server.uri()],
+                expected_actions_per_take: 1,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            receipt_polls.load(Ordering::Relaxed) >= 6,
+            "expected receipt polling while pending"
+        );
+        let expected = match outcome {
+            TakerResult::Mined => (40, 40, 0, 0),
+            TakerResult::Pending => {
+                let base = benchmark_validity(30, 30, 0, 30, 0);
+                assert!(
+                    !with_rolling_deadline(
+                        base.clone(),
+                        Mix::OrderBookBatch(1),
+                        output.deadline_aborted
+                    )
+                    .0
+                );
+                assert_eq!(
+                    with_rolling_deadline(
+                        base.clone(),
+                        Mix::OrderBookBatchSeeded(1),
+                        output.deadline_aborted
+                    ),
+                    base
+                );
+                (30, 30, 0, 10)
+            }
+            TakerResult::Reverted | TakerResult::Rejected => {
+                assert!(
+                    output
+                        .errors
+                        .iter()
+                        .any(|e| e.message.contains("taker receipt failure"))
+                );
+                (40, 30, 10, 0)
+            }
+        };
+        assert_eq!(
+            (
+                attempted.load(Ordering::Acquire),
+                sent.load(Ordering::Acquire),
+                errors.load(Ordering::Acquire),
+                output.deadline_aborted
+            ),
+            expected
+        );
+        assert_eq!(sent_hashes.lock().unwrap().len(), expected.1 as usize);
+        assert_eq!(output.ambiguous_errors, 0);
     }
 }

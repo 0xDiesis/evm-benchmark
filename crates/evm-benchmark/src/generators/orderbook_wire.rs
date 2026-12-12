@@ -227,6 +227,7 @@ pub fn abi_unwrap_v2(input: &[u8]) -> Result<&[u8]> {
     );
     let len = usize::try_from(U256::from_be_slice(&input[36..68]))
         .map_err(|_| anyhow::anyhow!("ABI bytes length overflow"))?;
+    ensure!(len <= input.len() - 68, "calldata length exceeds payload");
     let padded = len.next_multiple_of(32);
     ensure!(input.len() == 68 + padded, "calldata length mismatch");
     ensure!(
@@ -897,6 +898,15 @@ pub fn wire_action_precharge(action: WireAction) -> u64 {
     };
     radix * 50 + storage * 200 + (log_bytes + OUTCOME_BYTES) * 2
 }
+
+mod receipts;
+#[cfg(test)]
+pub(crate) use receipts::test_fill;
+pub(crate) use receipts::verify_taker_outcomes;
+pub use receipts::{
+    ACTION_ACCEPTED_TOPIC, ACTION_REJECTED_TOPIC, BATCH_OUTCOME_V2_TOPIC,
+    COMPACT_BATCH_LOG_V3_TOPIC, TRADE_FILL_TOPIC,
+};
 
 #[cfg(test)]
 mod tests {

@@ -18,8 +18,9 @@ use evm_benchmark::config::SubmissionMethod;
 use evm_benchmark::generators::judged_mix::{MAX_ACTIVE_ORDERS_PER_MARKET, TAKER_LOTS};
 use evm_benchmark::generators::orderbook;
 use evm_benchmark::generators::orderbook_wire::{
-    DXA3_FLAG_COMPACT_BATCH_LOG, DXA3_PACKED_POST_ONLY, DXA3_PACKED_SIDE_SELL, DecodedDxa3Action,
-    OrderBookWire, abi_unwrap_v2, decode_dxa3_wire,
+    ACTION_ACCEPTED_TOPIC, COMPACT_BATCH_LOG_V3_TOPIC, DXA3_FLAG_COMPACT_BATCH_LOG,
+    DXA3_PACKED_POST_ONLY, DXA3_PACKED_SIDE_SELL, DecodedDxa3Action, OrderBookWire,
+    TRADE_FILL_TOPIC, abi_unwrap_v2, decode_dxa3_wire,
 };
 use evm_benchmark::generators::spot_book;
 use evm_benchmark::modes::run_sustained;
@@ -43,6 +44,7 @@ fn throughput_lock() -> &'static tokio::sync::Mutex<()> {
 
 #[derive(Deserialize)]
 struct BatchRpcCall {
+    method: String,
     id: usize,
     params: Vec<String>,
 }
@@ -56,6 +58,8 @@ struct RecordedBatch {
 
 struct MockSinkState {
     setup_nonces: Mutex<HashMap<Address, u64>>,
+    taker_envelopes: Mutex<HashMap<B256, Arc<TxEnvelope>>>,
+    taker_reads: AtomicUsize,
     setup_hashes: Mutex<HashSet<B256>>,
     seeded_markets: Mutex<HashSet<B256>>,
     created_market_calls: AtomicUsize,
@@ -73,6 +77,8 @@ impl MockSinkState {
     fn new(expected_batch_size: usize) -> Self {
         Self {
             setup_nonces: Mutex::new(HashMap::new()),
+            taker_envelopes: Mutex::default(),
+            taker_reads: AtomicUsize::new(0),
             setup_hashes: Mutex::new(HashSet::new()),
             seeded_markets: Mutex::new(HashSet::new()),
             created_market_calls: AtomicUsize::new(0),
@@ -268,23 +274,8 @@ fn handle_single_rpc(body: &[u8], state: &MockSinkState) -> Vec<u8> {
             })
         }
         "eth_getTransactionReceipt" => {
-            let hash_str = req["params"][0].as_str().unwrap_or_default();
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "transactionHash": hash_str,
-                    "blockNumber": "0x11",
-                    "blockHash": format!("{:?}", B256::repeat_byte(0xab)),
-                    "transactionIndex": "0x0",
-                    "gasUsed": "0x5208",
-                    "cumulativeGasUsed": "0x5208",
-                    "status": "0x1",
-                    "from": format!("{:?}", Address::ZERO),
-                    "to": format!("{:?}", spot_book::SPOT_BOOK),
-                    "logs": []
-                }
-            })
+            let hash = req["params"][0].as_str().unwrap();
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":receipt(state,hash)})
         }
         "eth_getBlockReceipts" => serde_json::json!({
             "jsonrpc": "2.0",
@@ -313,26 +304,168 @@ fn handle_single_rpc(body: &[u8], state: &MockSinkState) -> Vec<u8> {
     serde_json::to_vec(&resp).unwrap()
 }
 
-fn is_dxa3_taker_raw_tx(raw: &[u8]) -> bool {
-    let Ok(envelope) = TxEnvelope::decode_2718(&mut &raw[..]) else {
-        return false;
+fn receipt(state: &MockSinkState, hash_str: &str) -> serde_json::Value {
+    let hash = B256::from_str(hash_str).unwrap();
+    // Model a node acknowledging admission first. Build the matching receipt
+    // only when queried and never hold the shared lock while serializing it.
+    let taker = state.taker_envelopes.lock().get(&hash).cloned();
+    if let Some(taker) = taker {
+        state.taker_reads.fetch_add(1, Ordering::Relaxed);
+        return simulated_taker_receipt(&taker, hash);
+    }
+    if !state.setup_hashes.lock().contains(&hash) && !state.load_hashes.lock().contains(&hash) {
+        return serde_json::Value::Null;
+    }
+    serde_json::json!({"transactionHash":hash,"blockNumber":"0x11","blockHash":B256::repeat_byte(0xab),
+        "transactionIndex":"0x0","gasUsed":"0x5208","cumulativeGasUsed":"0x5208","status":"0x1",
+        "from": Address::ZERO, "to":spot_book::SPOT_BOOK,"logs":[]})
+}
+
+fn scalar(data: &mut Vec<u8>, x: u64) {
+    if x < 128 {
+        data.push(x as u8);
+        return;
+    }
+    let bytes = x.to_be_bytes();
+    let significant = &bytes[(x.leading_zeros() / 8) as usize..];
+    data.push(128 + significant.len() as u8);
+    data.extend_from_slice(significant);
+}
+
+// Independent, contiguous reference encoding of the frozen exchange frame.
+// Each synthetic taker fills two equal maker orders at its limit price.
+fn matched_compact_log(wire: &[u8], principal: Address) -> serde_json::Value {
+    let decoded = decode_dxa3_wire(wire).unwrap();
+    let mut frame = b"\0\x20DIESIS\0EXCHANGE_ACTION_RESULT\0V2".to_vec();
+    frame.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+    frame.extend_from_slice(wire);
+    frame.extend_from_slice(&wire[8..10]);
+    let mut data = vec![1];
+    data.extend_from_slice(&[0; 32]);
+    data.extend_from_slice(&wire[7..10 + 32 * decoded.market_table.len()]);
+    for (i, action) in decoded.actions.into_iter().enumerate() {
+        let DecodedDxa3Action::Place {
+            market_idx,
+            packed_flags,
+            price,
+            qty,
+            client_id,
+            ..
+        } = action
+        else {
+            panic!("expected taker")
+        };
+        let order = i as u64 * 3 + 3;
+        frame.extend_from_slice(&(i as u16).to_be_bytes());
+        frame.extend_from_slice(&[1, 0, 0, 0]);
+        frame.extend_from_slice(&U256::from(order).to_be_bytes::<32>());
+        data.extend_from_slice(&[
+            0x41 | ((packed_flags & DXA3_PACKED_SIDE_SELL) << 4),
+            market_idx,
+        ]);
+        for value in [order, price, qty, client_id, 0, 2] {
+            scalar(&mut data, value);
+        }
+        assert!(qty.is_multiple_of(2));
+        for maker_id in [order - 2, order - 1] {
+            data.push(0);
+            data.extend_from_slice(Address::with_last_byte(7).as_slice());
+            for value in [maker_id, price, qty / 2, 0, 0, 0] {
+                scalar(&mut data, value);
+            }
+        }
+    }
+    data[1..33].copy_from_slice(keccak256(frame).as_slice());
+    serde_json::json!({"address":spot_book::SPOT_BOOK,"topics":[COMPACT_BATCH_LOG_V3_TOPIC,principal.into_word()],
+        "data":format!("0x{}",hex::encode(data))})
+}
+
+fn taker_envelope(raw: &[u8]) -> Option<TxEnvelope> {
+    let envelope = TxEnvelope::decode_2718(&mut &raw[..]).unwrap();
+    let wire = abi_unwrap_v2(envelope.input()).unwrap();
+    let v3 = wire.starts_with(b"DXA3");
+    if v3 {
+        let start = 10 + 32 * usize::from(wire[7]);
+        if wire[start] != 1 || wire[start + 2] & DXA3_PACKED_POST_ONLY != 0 {
+            return None;
+        }
+    } else if wire[12] != 1 || wire[12 + 55] & 1 != 0 {
+        return None;
+    }
+    Some(envelope)
+}
+
+fn simulated_taker_receipt(envelope: &TxEnvelope, hash: B256) -> serde_json::Value {
+    let wire = abi_unwrap_v2(envelope.input()).unwrap();
+    let sender = recover_legacy_sender(envelope);
+    let logs = if wire.starts_with(b"DXA3") {
+        vec![matched_compact_log(wire, sender)]
+    } else {
+        let (actions, tail) = wire[12..].as_chunks::<152>();
+        assert!(tail.is_empty());
+        let mut logs = Vec::with_capacity(actions.len() * 3);
+        for (i, action) in actions.iter().enumerate() {
+            let market = B256::from_slice(&action[20..52]);
+            let qty = u64::from_be_bytes(action[68..76].try_into().unwrap());
+            let order = 3 * i as u64 + 3;
+            let order_topic = B256::from(U256::from(order));
+            for maker_id in [order - 2, order - 1] {
+                let mut fill = [0; 160];
+                fill[31] = 7;
+                fill[44..64].copy_from_slice(sender.as_slice());
+                fill[95] = action[52];
+                fill[120..128].copy_from_slice(&action[60..68]);
+                fill[152..160].copy_from_slice(&(qty / 2).to_be_bytes());
+                let maker = B256::from(U256::from(maker_id));
+                logs.push(serde_json::json!({
+                    "address":spot_book::SPOT_BOOK,
+                    "topics":[TRADE_FILL_TOPIC,market,maker,order_topic],
+                    "data":format!("0x{}",hex::encode(fill))
+                }));
+            }
+            let mut client = [0; 32];
+            client[..16].copy_from_slice(&action[4..20]);
+            let mut data = [0; 96];
+            data[31] = 1;
+            data[44..64].copy_from_slice(sender.as_slice());
+            data[88..].copy_from_slice(&order.to_be_bytes());
+            logs.push(serde_json::json!({
+                "address":spot_book::SPOT_BOOK,
+                "topics":[ACTION_ACCEPTED_TOPIC,B256::from(client),B256::from(U256::from(i)),market],
+                "data":format!("0x{}",hex::encode(data))
+            }));
+        }
+        logs
     };
-    let Ok(wire) = abi_unwrap_v2(envelope.input()) else {
-        return false;
-    };
-    let Ok(decoded) = decode_dxa3_wire(wire) else {
-        return false;
-    };
-    matches!(
-        decoded.actions.first(),
-        Some(DecodedDxa3Action::Place { packed_flags, .. })
-            if (packed_flags & DXA3_PACKED_POST_ONLY) == 0
-    )
+    serde_json::json!({
+        "transactionHash":hash,"blockNumber":"0x11","blockHash":B256::repeat_byte(0xab),
+        "status":"0x1","from":sender,"to":spot_book::SPOT_BOOK,"gasUsed":"0x5208","logs":logs
+    })
 }
 
 fn handle_batch_rpc(body: &[u8], conn_id: usize, state: &MockSinkState) -> Vec<u8> {
     let calls: Vec<BatchRpcCall> =
         serde_json::from_slice(body).expect("valid JSON-RPC batch array");
+    if calls
+        .iter()
+        .all(|call| call.method == "eth_getTransactionReceipt")
+    {
+        let replies: Vec<_> = calls
+            .iter()
+            .rev()
+            .map(|call| {
+                serde_json::json!({
+                    "jsonrpc":"2.0","id":call.id,"result":receipt(state,&call.params[0])
+                })
+            })
+            .collect();
+        return serde_json::to_vec(&replies).unwrap();
+    }
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.method == "eth_sendRawTransaction")
+    );
     let len = calls.len();
     let reject_takers = state.reject_dxa3_takers.load(Ordering::Relaxed);
     state.rpc_batch_posts.fetch_add(1, Ordering::Relaxed);
@@ -348,7 +481,9 @@ fn handle_batch_rpc(body: &[u8], conn_id: usize, state: &MockSinkState) -> Vec<u
         }
         let raw_hex = call.params[0].trim_start_matches("0x");
         let raw = hex::decode(raw_hex).expect("valid batch raw tx hex");
-        if reject_takers && is_dxa3_taker_raw_tx(&raw) {
+        let hash = keccak256(&raw);
+        let taker = taker_envelope(&raw);
+        if reject_takers && taker.is_some() {
             use std::io::Write;
             write!(
                 out,
@@ -358,7 +493,16 @@ fn handle_batch_rpc(body: &[u8], conn_id: usize, state: &MockSinkState) -> Vec<u
             .unwrap();
             continue;
         }
-        let hash = keccak256(&raw);
+        if let Some(envelope) = taker {
+            assert!(
+                state
+                    .taker_envelopes
+                    .lock()
+                    .insert(hash, Arc::new(envelope))
+                    .is_none(),
+                "duplicate taker submission"
+            );
+        }
         raw_txs.push(raw);
         hashes.push(hash);
 
@@ -761,7 +905,7 @@ async fn sustained_orderbook_16_markets_dxa3_high_throughput_and_monotonic_nonce
     let _ = std::fs::remove_file(&mix_path);
 
     let load_secs = (result.load_duration_ms as f64 / 1000.0).max(0.001);
-    let offered_actions = u64::from(result.attempted) * u64::from(batch_size);
+    let offered_actions = state.load_hashes.lock().len() as u64 * u64::from(batch_size);
     let offered_actions_per_sec = offered_actions as f64 / load_secs;
     let summary = verify_recorded_stream(
         &state,
@@ -788,10 +932,24 @@ async fn sustained_orderbook_16_markets_dxa3_high_throughput_and_monotonic_nonce
         summary.distinct_senders,
     );
 
-    assert_eq!(result.errors, 0, "zero submission errors");
+    if !cfg!(debug_assertions) {
+        assert!(
+            state.taker_reads.load(Ordering::Relaxed) > 0,
+            "no mined taker credit exercised"
+        );
+    }
+    assert_eq!(
+        result.errors, 0,
+        "zero submission errors: {:?}",
+        result.submission_errors
+    );
     assert_eq!(result.pool_full_errors, 0);
     assert_eq!(result.ambiguous_errors, 0);
     assert_eq!(result.deadline_aborted, 0);
+    assert_eq!(
+        u64::from(result.attempted),
+        u64::from(target_tps) * duration_secs
+    );
     assert_eq!(result.sent, result.attempted);
     assert_eq!(result.confirmed, result.sent);
     assert_eq!(summary.total_txs, result.sent as usize);
@@ -827,9 +985,10 @@ async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
     let senders: usize = 256;
     // Release targets 212,992 offered actions/s (3,328 tx/s * 64 actions/tx; exact multiple of
     // 16 workers * 16 rpc_batch_size so every worker finishes cleanly ahead of the 3s deadline);
-    // debug builds pace the 256-tx correctness run over 4s (250ms/batch).
-    let target_tps: u32 = if cfg!(debug_assertions) { 64 } else { 3_328 };
-    let duration_secs: u64 = if cfg!(debug_assertions) { 4 } else { 3 };
+    // Debug simulates three full ABI logs per taker action. Give each
+    // unoptimized 16-tx post 500ms while keeping the same 256 submissions.
+    let target_tps: u32 = if cfg!(debug_assertions) { 32 } else { 3_328 };
+    let duration_secs: u64 = if cfg!(debug_assertions) { 8 } else { 3 };
 
     let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
     let config = make_orderbook_config(
@@ -853,7 +1012,7 @@ async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
     let _ = std::fs::remove_file(&mix_path);
 
     let load_secs = (result.load_duration_ms as f64 / 1000.0).max(0.001);
-    let offered_actions = u64::from(result.attempted) * u64::from(batch_size);
+    let offered_actions = state.load_hashes.lock().len() as u64 * u64::from(batch_size);
     let offered_actions_per_sec = offered_actions as f64 / load_secs;
     let summary = verify_recorded_stream(
         &state,
@@ -880,13 +1039,28 @@ async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
         summary.distinct_senders,
     );
 
-    assert_eq!(result.errors, 0, "zero submission errors");
+    if !cfg!(debug_assertions) {
+        assert!(
+            state.taker_reads.load(Ordering::Relaxed) > 0,
+            "no mined taker credit exercised"
+        );
+    }
+    assert_eq!(
+        result.errors, 0,
+        "zero submission errors: {:?}",
+        result.submission_errors
+    );
     assert_eq!(result.pool_full_errors, 0);
     assert_eq!(result.ambiguous_errors, 0);
     assert_eq!(result.deadline_aborted, 0);
+    assert_eq!(
+        u64::from(result.attempted),
+        u64::from(target_tps) * duration_secs
+    );
     assert_eq!(result.sent, result.attempted);
     assert_eq!(result.confirmed, result.sent);
     assert_eq!(summary.total_txs, result.sent as usize);
+    assert_eq!(summary.total_actions, offered_actions as usize);
     assert_eq!(summary.distinct_markets, usize::from(markets));
     assert!(summary.total_cancels > 0, "cancels must execute");
     assert_eq!(
