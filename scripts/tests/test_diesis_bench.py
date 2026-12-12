@@ -588,51 +588,62 @@ class OrderBookMetrics(unittest.TestCase):
         self.assertEqual(metrics["finalized_transactions_per_second"], 2 / 3)
 
     @staticmethod
-    def _abi_wrap_bytes(payload):
-        padded = ((len(payload) + 31) // 32) * 32
-        return (32).to_bytes(32, "big") + len(payload).to_bytes(32, "big") + payload + b"\x00" * (padded - len(payload))
+    def _v3_scalar(value):
+        if value == 0:
+            return b"\x00"
+        if value < 0x80:
+            return bytes([value])
+        raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+        return bytes([0x80 + len(raw)]) + raw
+
+    @classmethod
+    def _v3_place_body(cls, order_id, price, placed, client_id=0, matched=False, resting=None, effects=()):
+        out = (cls._v3_scalar(order_id) + cls._v3_scalar(price)
+               + cls._v3_scalar(placed) + cls._v3_scalar(client_id))
+        if matched:
+            out += cls._v3_scalar(0 if resting is None else resting)
+            out += cls._v3_scalar(len(effects))
+            for eff in effects:
+                out += eff
+        return out
+
+    @classmethod
+    def _v3_cancel_body(cls, order_id, price, cancelled):
+        return cls._v3_scalar(order_id) + cls._v3_scalar(price) + cls._v3_scalar(cancelled)
+
+    @classmethod
+    def _v3_fill_effect(cls, maker_addr, maker_oid, price, lots, maker_rem, maker_fee=0, taker_fee=0):
+        return (b"\x00" + maker_addr + cls._v3_scalar(maker_oid) + cls._v3_scalar(price)
+                + cls._v3_scalar(lots) + cls._v3_scalar(maker_rem)
+                + cls._v3_scalar(maker_fee) + cls._v3_scalar(taker_fee))
+
+    @classmethod
+    def _v3_expired_effect(cls, maker_addr, maker_oid, price, lots):
+        return (b"\x01" + maker_addr + cls._v3_scalar(maker_oid)
+                + cls._v3_scalar(price) + cls._v3_scalar(lots))
 
     @staticmethod
-    def _compact_v2_log(entries, abi_wrapped=False, extra_byte=b""):
+    def _v3_log(markets, outcome_bytes_list, principal=b"\x11" * 20, version=1,
+                result_hash=b"\x33" * 32, topics=None, extra=b""):
+        payload = (bytes([version]) + result_hash + bytes([len(markets)])
+                   + len(outcome_bytes_list).to_bytes(2, "big")
+                   + b"".join(markets) + b"".join(outcome_bytes_list) + extra)
+        if topics is None:
+            topics = [observer.COMPACT_BATCH_LOG_V3_TOPIC, "0x" + ("00" * 12) + principal.hex()]
+        return dict(address=observer.SPOT_BOOK, topics=topics, data="0x" + payload.hex())
+
+    @staticmethod
+    def _compact_v2_log(entries, extra_byte=b"", topics=None):
         # entries: list of (tag, reason, value_bytes32)
         payload = b"\xaa" * 32 + b"\xbb" * 20 + len(entries).to_bytes(2, "big")
         for tag, reason, value in entries:
             payload += bytes([tag]) + reason.to_bytes(2, "big") + value
-        if abi_wrapped:
-            payload = OrderBookMetrics._abi_wrap_bytes(payload)
         payload += extra_byte
-        return dict(address=observer.SPOT_BOOK, topics=[observer.BATCH_OUTCOME_V2_TOPIC], data="0x" + payload.hex())
+        if topics is None:
+            topics = [observer.BATCH_OUTCOME_V2_TOPIC]
+        return dict(address=observer.SPOT_BOOK, topics=topics, data="0x" + payload.hex())
 
-    @staticmethod
-    def _compact_v3_bitmap_log(outcomes, fills=0, magic=False, abi_wrapped=False, corrupt_tail=False):
-        n = len(outcomes)
-        accepted = sum(outcomes)
-        rejected = n - accepted
-        bitmap = bytearray((n + 7) // 8)
-        for idx, ok in enumerate(outcomes):
-            if ok:
-                bitmap[idx // 8] |= 1 << (idx % 8)
-        if corrupt_tail:
-            bitmap[-1] |= 0x80
-        if magic:
-            payload = (b"DXL3" + bytes([3, 0]) + n.to_bytes(2, "big") + accepted.to_bytes(2, "big")
-                       + rejected.to_bytes(2, "big") + fills.to_bytes(2, "big") + bytes(bitmap))
-        else:
-            payload = (b"\xcc" * 32 + b"\xdd" * 20 + n.to_bytes(2, "big") + accepted.to_bytes(2, "big")
-                       + rejected.to_bytes(2, "big") + fills.to_bytes(2, "big") + bytes(bitmap))
-        if abi_wrapped:
-            payload = OrderBookMetrics._abi_wrap_bytes(payload)
-        return dict(address=observer.SPOT_BOOK, topics=[observer.COMPACT_BATCH_LOG_V3_TOPIC], data="0x" + payload.hex())
-
-    @staticmethod
-    def _compact_v3_records_log(entries):
-        # entries: list of (tag, reason, result_id_u64)
-        payload = b"\xee" * 32 + b"\xff" * 20 + len(entries).to_bytes(2, "big")
-        for tag, reason, rid in entries:
-            payload += bytes([tag]) + reason.to_bytes(2, "big") + rid.to_bytes(8, "big")
-        return dict(address=observer.SPOT_BOOK, topics=[observer.COMPACT_BATCH_LOG_V3_TOPIC], data="0x" + payload.hex())
-
-    def test_compact_v2_batch_outcome_log_decodes_raw_abi_and_taker_fills(self):
+    def test_compact_v2_batch_outcome_log_decodes_raw_and_rejects_invalid(self):
         oid1 = (101).to_bytes(32, "big")
         oid2 = (102).to_bytes(32, "big")
 
@@ -644,9 +655,16 @@ class OrderBookMetrics(unittest.TestCase):
             dict(transactionHash="v2raw", status="0x1", gasUsed="0x5208", logs=[
                 self._compact_v2_log([(1, 0, oid1), (3, 7, b"\x00" * 32)]),
             ]),
-            dict(transactionHash="v2abi", status="0x1", gasUsed="0x5208", logs=[
-                self._compact_v2_log([(1, 0, oid1), (1, 0, oid2)], abi_wrapped=True),
+            dict(transactionHash="v2take", status="0x1", gasUsed="0x5208", logs=[
+                self._compact_v2_log([(1, 0, oid1), (1, 0, oid2)]),
                 fill("a", oid1), fill("b", oid1), fill("c", oid2), fill("d", oid2),
+            ]),
+            dict(transactionHash="v2badreason", status="0x1", gasUsed="0x5208", logs=[
+                self._compact_v2_log([(1, 0, oid1), (3, 0x0016, b"\x00" * 32)]),
+            ]),
+            dict(transactionHash="v2badtopic", status="0x1", gasUsed="0x5208", logs=[
+                self._compact_v2_log([(1, 0, oid1), (3, 0, b"\x00" * 32)],
+                                     topics=[observer.BATCH_OUTCOME_V2_TOPIC, "0x" + "00" * 32]),
             ]),
             dict(transactionHash="v2padded", status="0x1", gasUsed="0x5208", logs=[
                 self._compact_v2_log([(1, 0, oid1), (3, 0, b"\x00" * 32)], extra_byte=b"\x00"),
@@ -658,65 +676,183 @@ class OrderBookMetrics(unittest.TestCase):
         ]
         parsed = observer.parse_receipts(raw_receipts, orderbook=True)
         self.assertEqual(parsed["v2raw"]["action_outcomes"], {0: True, 1: False})
-        self.assertEqual(parsed["v2abi"]["action_outcomes"], {0: True, 1: True})
-        self.assertTrue(parsed["v2abi"]["complete_takers"])
+        self.assertEqual(parsed["v2take"]["action_outcomes"], {0: True, 1: True})
+        self.assertTrue(parsed["v2take"]["complete_takers"])
+        self.assertIsNone(parsed["v2badreason"]["action_outcomes"])
+        self.assertIsNone(parsed["v2badtopic"]["action_outcomes"])
         self.assertIsNone(parsed["v2padded"]["action_outcomes"])
         self.assertIsNone(parsed["v2mixed"]["action_outcomes"])
 
-        methods = dict(v2raw="SpotBatch", v2abi="SpotBatchTake", v2padded="SpotBatch", v2mixed="SpotBatch")
-        metrics = observer.orderbook_metrics(list(methods), methods, parsed, attempted=4, size=2, window=2)
+        methods = dict(
+            v2raw="SpotBatch",
+            v2take="SpotBatchTake",
+            v2badreason="SpotBatch",
+            v2badtopic="SpotBatch",
+            v2padded="SpotBatch",
+            v2mixed="SpotBatch",
+        )
+        metrics = observer.orderbook_metrics(list(methods), methods, parsed, attempted=6, size=2, window=2)
         self.assertEqual(metrics["actions_accepted"], 3)
         self.assertEqual(metrics["actions_rejected"], 1)
-        self.assertEqual(metrics["finalized_transactions_with_unknown_outcomes"], 2)
+        self.assertEqual(metrics["finalized_transactions_with_unknown_outcomes"], 4)
 
-    def test_compact_v3_batch_log_decodes_bitmap_dxl3_records_and_rejects_malformed(self):
-        oid1 = f"0x{11:064x}"
-        raw_receipts = [
-            dict(transactionHash="v3bmp", status="0x1", gasUsed="0x5208", logs=[
-                self._compact_v3_bitmap_log([True, True, False, True], fills=6),
-            ]),
-            dict(transactionHash="v3dxl3", status="0x1", gasUsed="0x5208", logs=[
-                self._compact_v3_bitmap_log([True, True, True, True], fills=8, magic=True, abi_wrapped=True),
-            ]),
-            dict(transactionHash="v3rec", status="0x1", gasUsed="0x5208", logs=[
-                self._compact_v3_records_log([(1, 0, 11), (3, 0, 0), (3, 9, 0), (2, 0, 12)]),
-                dict(address=observer.SPOT_BOOK, topics=[observer.TRADE_FILL_TOPIC, f"0x{3:064x}", "0x" + "a" * 64, oid1]),
-                dict(address=observer.SPOT_BOOK, topics=[observer.TRADE_FILL_TOPIC, f"0x{3:064x}", "0x" + "b" * 64, oid1]),
-            ]),
-            dict(transactionHash="v3shortfill", status="0x1", gasUsed="0x5208", logs=[
-                self._compact_v3_bitmap_log([True, True, True, True], fills=7, magic=True),
-            ]),
-            dict(transactionHash="v3badbits", status="0x1", gasUsed="0x5208", logs=[
-                self._compact_v3_bitmap_log([True, False, True, True], fills=6, corrupt_tail=True),
-            ]),
-            dict(transactionHash="v3dup", status="0x1", gasUsed="0x5208", logs=[
-                self._compact_v3_bitmap_log([True, True, True, True], fills=8),
-                self._compact_v3_bitmap_log([True, True, True, True], fills=8),
-            ]),
-        ]
-        parsed = observer.parse_receipts(raw_receipts, orderbook=True)
-        self.assertEqual(parsed["v3bmp"]["action_outcomes"], {0: True, 1: True, 2: False, 3: True})
-        self.assertTrue(parsed["v3bmp"]["complete_takers"])
-        self.assertEqual(parsed["v3dxl3"]["action_outcomes"], {0: True, 1: True, 2: True, 3: True})
-        self.assertTrue(parsed["v3dxl3"]["complete_takers"])
-        self.assertEqual(parsed["v3rec"]["action_outcomes"], {0: True, 1: True, 2: False, 3: True})
-        self.assertFalse(parsed["v3shortfill"]["complete_takers"])
-        self.assertIsNone(parsed["v3badbits"]["action_outcomes"])
-        self.assertIsNone(parsed["v3dup"]["action_outcomes"])
+    def test_compact_v3_canonical_byte_vectors_and_negative_cases(self):
+        market_a = b"\xa1" * 32
+        market_b = b"\xb2" * 32
+        maker = b"\x22" * 20
+        principal = b"\x11" * 20
 
-        methods = dict(
-            v3bmp="SpotBatch",
-            v3dxl3="SpotBatchTake",
-            v3rec="SpotBatch",
-            v3shortfill="SpotBatchTake",
-            v3badbits="SpotBatch",
-            v3dup="SpotBatch",
+        # 1. Exact frozen resting-place vector from diesis-exchange-wire compact_batch_v3/tests.rs:
+        # head=0x01 (tag=1, buy, on-book, unmatched), market=0, order=200 (0x81 c8), price=100, lots=10, client=0
+        frozen_place = bytes([0x01, 0, 0x81, 200, 100, 10, 0])
+        frozen_log = self._v3_log([market_a], [frozen_place], principal=principal)
+        self.assertEqual(
+            bytes.fromhex(frozen_log["data"][2:]),
+            b"\x01" + b"\x33" * 32 + b"\x01\x00\x01" + market_a + frozen_place,
         )
-        metrics = observer.orderbook_metrics(list(methods), methods, parsed, attempted=6, size=4, window=2)
-        self.assertEqual(metrics["actions_accepted"], 10)  # 3 + 4 + 3
-        self.assertEqual(metrics["actions_rejected"], 2)   # 1 + 0 + 1
-        self.assertEqual(metrics["finalized_transactions_with_unknown_outcomes"], 3)  # shortfill + badbits + dup
-        self.assertAlmostEqual(metrics["finalized_actions_per_second"], 5.0)
+
+        # 2. Mixed batch covering resting place, matched place (2 exhausting fills + expired maker),
+        # cancel (tag 3), off-book cancel (tag 2), cancel-replace (tag 4), and rejections
+        # (both context_is_market=1 and context_is_market=0).
+        matched_place = (
+            bytes([0x01 | 0x10 | 0x40, 0])  # tag=1, sell, matched
+            + self._v3_place_body(
+                order_id=300,
+                price=99,
+                placed=6,
+                client_id=0x7c,
+                matched=True,
+                resting=0,
+                effects=[
+                    self._v3_fill_effect(maker, 3, 99, 4, maker_rem=0, maker_fee=0, taker_fee=495),
+                    self._v3_expired_effect(principal, 4, 98, 7),
+                    self._v3_fill_effect(maker, 5, 99, 2, maker_rem=1, maker_fee=0, taker_fee=200),
+                ],
+            )
+        )
+        cancel_client = bytes([0x03 | 0x10, 1]) + self._v3_cancel_body(9, 101, 6)
+        cancel_offbook = bytes([0x02 | 0x20, 1]) + self._v3_cancel_body(10, 101, 6)
+        cancel_replace = (
+            bytes([0x04 | 0x20, 0, 0x01])  # tag=4, new off_book, leg: cancelled sell on-book
+            + self._v3_cancel_body(200, 100, 10)
+            + self._v3_place_body(order_id=301, price=100, placed=10)
+        )
+        rej_market_ctx = bytes([0x01 | 0x08 | 0x10, 1]) + (8).to_bytes(2, "big")
+        rej_explicit_ctx = bytes([0x03 | 0x08, 0]) + (6).to_bytes(2, "big") + self._v3_scalar(999)
+
+        mixed_log = self._v3_log(
+            [market_a, market_b],
+            [frozen_place, matched_place, cancel_client, cancel_offbook,
+             cancel_replace, rej_market_ctx, rej_explicit_ctx],
+            principal=principal,
+        )
+
+        # 3. Complete 2-action SpotBatchTake (each taker fills 2 distinct makers exhaustively).
+        taker1 = bytes([0x01 | 0x40, 0]) + self._v3_place_body(
+            order_id=501, price=105, placed=2, matched=True, resting=0,
+            effects=[
+                self._v3_fill_effect(maker, 11, 101, 1, maker_rem=0),
+                self._v3_fill_effect(maker, 12, 102, 1, maker_rem=0),
+            ],
+        )
+        taker2 = bytes([0x01 | 0x10 | 0x40, 0]) + self._v3_place_body(
+            order_id=502, price=95, placed=2, matched=True, resting=0,
+            effects=[
+                self._v3_fill_effect(maker, 13, 99, 1, maker_rem=0),
+                self._v3_fill_effect(maker, 14, 98, 1, maker_rem=0),
+            ],
+        )
+        take_log = self._v3_log([market_a], [taker1, taker2], principal=principal)
+
+        # Negative / malformed V3 cases:
+        # a) Non-exhausting fill (maker_remaining > 0 AND taker unfilled > 0)
+        non_exhausting = bytes([0x01 | 0x40, 0]) + self._v3_place_body(
+            order_id=601, price=100, placed=10, matched=True, resting=0,
+            effects=[self._v3_fill_effect(maker, 21, 100, 4, maker_rem=2)],
+        )
+        # b) Wrong topic count (1 instead of 2)
+        bad_topic_count = self._v3_log([market_a], [frozen_place], topics=[observer.COMPACT_BATCH_LOG_V3_TOPIC])
+        # c) Dirty principal topic padding (nonzero top 12 bytes)
+        dirty_principal = self._v3_log(
+            [market_a], [frozen_place],
+            topics=[observer.COMPACT_BATCH_LOG_V3_TOPIC, "0x" + "01" * 32],
+        )
+        # d) Unknown / reserved head bit 0x80
+        reserved_head = self._v3_log([market_a], [bytes([0x81, 0, 0x81, 200, 100, 10, 0])])
+        # e) Non-canonical scalar (0x81 0x7f instead of 0x7f for order_id=127)
+        noncanon_scalar = self._v3_log([market_a], [bytes([0x01, 0, 0x81, 0x7f, 100, 10, 0])])
+        # f) Non-canonical rejection context (explicit context equals market_table[idx])
+        noncanon_ctx = self._v3_log(
+            [market_a],
+            [bytes([0x01 | 0x08, 0]) + (8).to_bytes(2, "big") + self._v3_scalar(int.from_bytes(market_a, "big"))],
+        )
+        # g) Invalid ReasonCodeV2 (0x0016 out of 1..=21)
+        bad_reason = self._v3_log([market_a], [bytes([0x01 | 0x08 | 0x10, 0]) + (0x0016).to_bytes(2, "big")])
+        # h) Out-of-range market index
+        bad_mkt_idx = self._v3_log([market_a], [bytes([0x01, 1, 0x81, 200, 100, 10, 0])])
+        # i) Trailing byte
+        trailing_byte = self._v3_log([market_a], [frozen_place], extra=b"\x00")
+        # j) Unused market table entry
+        unused_mkt = self._v3_log([market_a, market_b], [frozen_place])
+        # k) Mixed V3 + legacy fill log (P2-3)
+        legacy_fill = dict(
+            address=observer.SPOT_BOOK,
+            topics=[observer.TRADE_FILL_TOPIC, "0x" + market_a.hex(), f"0x{11:064x}", f"0x{501:064x}"],
+            data="0x" + "00" * 160,
+        )
+        # l) Mixed V3 + legacy L3 mutation log (P2-3)
+        legacy_l3 = dict(
+            address=observer.SPOT_BOOK,
+            topics=[observer.L3_MUTATION_TOPIC, "0x" + market_a.hex(), f"0x{200:064x}", "0x" + "00" * 12 + principal.hex()],
+            data="0x" + "00" * 160,
+        )
+
+        raw_receipts = [
+            dict(transactionHash="v3frozen", status="0x1", gasUsed="0x5208", logs=[frozen_log]),
+            dict(transactionHash="v3mixed_ok", status="0x1", gasUsed="0x5208", logs=[mixed_log]),
+            dict(transactionHash="v3take_ok", status="0x1", gasUsed="0x5208", logs=[take_log]),
+            dict(transactionHash="v3nonexhaust", status="0x1", gasUsed="0x5208",
+                 logs=[self._v3_log([market_a], [non_exhausting])]),
+            dict(transactionHash="v3badtopics", status="0x1", gasUsed="0x5208", logs=[bad_topic_count]),
+            dict(transactionHash="v3dirtyprin", status="0x1", gasUsed="0x5208", logs=[dirty_principal]),
+            dict(transactionHash="v3reshead", status="0x1", gasUsed="0x5208", logs=[reserved_head]),
+            dict(transactionHash="v3badscalar", status="0x1", gasUsed="0x5208", logs=[noncanon_scalar]),
+            dict(transactionHash="v3badctx", status="0x1", gasUsed="0x5208", logs=[noncanon_ctx]),
+            dict(transactionHash="v3badreason", status="0x1", gasUsed="0x5208", logs=[bad_reason]),
+            dict(transactionHash="v3badmkt", status="0x1", gasUsed="0x5208", logs=[bad_mkt_idx]),
+            dict(transactionHash="v3trailing", status="0x1", gasUsed="0x5208", logs=[trailing_byte]),
+            dict(transactionHash="v3unusedmkt", status="0x1", gasUsed="0x5208", logs=[unused_mkt]),
+            dict(transactionHash="v3mixfill", status="0x1", gasUsed="0x5208", logs=[take_log, legacy_fill]),
+            dict(transactionHash="v3mixl3", status="0x1", gasUsed="0x5208", logs=[frozen_log, legacy_l3]),
+            dict(transactionHash="v3mixleg", status="0x1", gasUsed="0x5208", logs=[frozen_log, self.outcome(0, True)]),
+            dict(transactionHash="v3dup", status="0x1", gasUsed="0x5208", logs=[frozen_log, frozen_log]),
+        ]
+
+        parsed = observer.parse_receipts(raw_receipts, orderbook=True)
+        self.assertEqual(parsed["v3frozen"]["action_outcomes"], {0: True})
+        self.assertEqual(parsed["v3mixed_ok"]["action_outcomes"],
+                         {0: True, 1: True, 2: True, 3: True, 4: True, 5: False, 6: False})
+        self.assertEqual(parsed["v3mixed_ok"]["makers"], [f"0x{3:064x}", f"0x{5:064x}"])
+        self.assertEqual(parsed["v3take_ok"]["action_outcomes"], {0: True, 1: True})
+        self.assertTrue(parsed["v3take_ok"]["complete_takers"])
+        self.assertEqual(parsed["v3take_ok"]["makers"],
+                         [f"0x{11:064x}", f"0x{12:064x}", f"0x{13:064x}", f"0x{14:064x}"])
+
+        for bad_hash in (
+            "v3nonexhaust", "v3badtopics", "v3dirtyprin", "v3reshead", "v3badscalar",
+            "v3badctx", "v3badreason", "v3badmkt", "v3trailing", "v3unusedmkt",
+            "v3mixfill", "v3mixl3", "v3mixleg", "v3dup",
+        ):
+            self.assertIsNone(parsed[bad_hash]["action_outcomes"], f"{bad_hash} must be rejected")
+            self.assertFalse(parsed[bad_hash]["complete_takers"], f"{bad_hash} complete_takers must be False")
+
+        # End-to-end orderbook_metrics integration on V3 takers + rejected malformed batch.
+        methods = dict(v3take_ok="SpotBatchTake", v3mixfill="SpotBatchTake")
+        metrics = observer.orderbook_metrics(list(methods), methods, parsed, attempted=2, size=2, window=2)
+        self.assertEqual(metrics["actions_accepted"], 2)
+        self.assertEqual(metrics["actions_rejected"], 0)
+        self.assertEqual(metrics["finalized_transactions_with_unknown_outcomes"], 1)
+        self.assertAlmostEqual(metrics["finalized_actions_per_second"], 1.0)
 
 
 class Fleet(unittest.TestCase):

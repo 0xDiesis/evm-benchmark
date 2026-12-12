@@ -67,12 +67,17 @@ INF = float("inf")
 # Spot-book trade fills (ExchangeTradeFillV2): topics[2] is the maker order id.
 SPOT_BOOK = "0xD1E515000000000000000000000000000000590D"
 TRADE_FILL_TOPIC = "0x74eea602401da7376b8e69a8401c0164dea612f7370c6d2ed8f016e86b19e5e2"
+L3_MUTATION_TOPIC = "0x083d99cea649c1d115fc1f70b8045c9b198634bd9b286cc43a595e2f5328fbdd"
 ACTION_ACCEPTED_TOPIC = "0x3ca6ab0c0316f6313bc20abbc2dc769133834b25425e93a865b9ef0892d83e2f"
 ACTION_REJECTED_TOPIC = "0x919a92f6cab2e02a0599f1c76ab564597ac54873d064ae7b21c5ba8a8744d958"
 # keccak256("ExchangeBatchOutcomeV2(bytes)")
 BATCH_OUTCOME_V2_TOPIC = "0xa6e41da504cff22a0297bb972d2a68ea59f288888392648e82c2d5df406cbca4"
 # keccak256("ExchangeCompactBatchLogV3(bytes)")
 COMPACT_BATCH_LOG_V3_TOPIC = "0xebafe34eb89bf1aa0980ec0fbf36f98a17902dd08f6f7dd1ce843b8f46249446"
+# Frozen V2 rejection reason codes from diesis-exchange-wire/src/logs_v2.rs (0x0001..=0x0015).
+VALID_REASON_CODES_V2 = frozenset(range(0x0001, 0x0016))
+VALID_ACTION_TAGS_V2 = frozenset(range(1, 11))
+COMPACT_V3_MAX_MARKETS = 64
 DIRECT_SPOT_METHODS = {"SpotPlace", "SpotCancel", "SpotTake"}
 WORD = re.compile(r"0x[0-9a-fA-F]{64}")
 
@@ -86,132 +91,220 @@ def _decode_hex_bytes(data):
         return None
 
 
-def _unwrap_abi_bytes(raw):
-    if len(raw) < 64 or int.from_bytes(raw[:32], "big") != 32:
-        return None
-    length = int.from_bytes(raw[32:64], "big")
-    padded = ((length + 31) // 32) * 32
-    if 64 + padded != len(raw) or any(raw[64 + length:]):
-        return None
-    return raw[64:64 + length]
+def _read_v3_scalar(raw, pos, max_bytes):
+    """Read a canonical minimal big-endian scalar of at most `max_bytes` significant bytes."""
+    if pos >= len(raw):
+        raise ValueError("truncated scalar")
+    first = raw[pos]
+    pos += 1
+    if first < 0x80:
+        return first, pos
+    length = first - 0x80
+    if length == 0 or length > max_bytes or pos + length > len(raw):
+        raise ValueError("noncanonical or truncated scalar length")
+    chunk = raw[pos:pos + length]
+    pos += length
+    if chunk[0] == 0 or (length == 1 and chunk[0] < 0x80):
+        raise ValueError("noncanonical scalar encoding")
+    return int.from_bytes(chunk, "big"), pos
 
 
-def _decode_bitmap_outcomes(bitmap, action_count, accepted_count):
-    if len(bitmap) != (action_count + 7) // 8:
-        return None
-    extra_bits = len(bitmap) * 8 - action_count
-    if extra_bits and (bitmap[-1] >> (8 - extra_bits)):
-        return None
-    outcomes = {}
-    ok = 0
-    for idx in range(action_count):
-        accepted = bool((bitmap[idx // 8] >> (idx % 8)) & 1)
-        outcomes[idx] = accepted
-        ok += accepted
-    if ok != accepted_count:
-        return None
-    return outcomes
+def _read_v3_cancel(raw, pos):
+    order_id, pos = _read_v3_scalar(raw, pos, 8)
+    price_ticks, pos = _read_v3_scalar(raw, pos, 8)
+    cancelled_lots, pos = _read_v3_scalar(raw, pos, 8)
+    if order_id == 0 or price_ticks == 0 or cancelled_lots == 0:
+        raise ValueError("zero cancel field")
+    return order_id, pos
 
 
-def _parse_batch_outcome_v2_payload(payload):
+def _read_v3_place(head, raw, pos):
+    order_id, pos = _read_v3_scalar(raw, pos, 8)
+    price_ticks, pos = _read_v3_scalar(raw, pos, 8)
+    placed_lots, pos = _read_v3_scalar(raw, pos, 8)
+    _client_order_id, pos = _read_v3_scalar(raw, pos, 32)
+    if order_id == 0 or price_ticks == 0 or placed_lots == 0:
+        raise ValueError("zero placement field")
+    off_book = bool(head & 0x20)
+    matched = bool(head & 0x40)
+    fill_makers = []
+    if matched:
+        if off_book:
+            raise ValueError("off-book order matched")
+        resting_lots, pos = _read_v3_scalar(raw, pos, 8)
+        effect_count, pos = _read_v3_scalar(raw, pos, 2)
+        if len(raw) - pos < effect_count * 24:
+            raise ValueError("truncated match effects")
+        unfilled = placed_lots
+        for _ in range(effect_count):
+            if unfilled == 0:
+                raise ValueError("effect after complete fill")
+            if pos + 21 > len(raw):
+                raise ValueError("truncated effect header")
+            kind = raw[pos]
+            pos += 1
+            maker = raw[pos:pos + 20]
+            pos += 20
+            maker_order_id, pos = _read_v3_scalar(raw, pos, 8)
+            eff_price, pos = _read_v3_scalar(raw, pos, 8)
+            eff_lots, pos = _read_v3_scalar(raw, pos, 8)
+            if maker == b"\x00" * 20 or maker_order_id == 0 or eff_price == 0 or eff_lots == 0:
+                raise ValueError("zero maker field")
+            if maker_order_id == order_id:
+                raise ValueError("order matched itself")
+            if kind == 0:
+                maker_remaining, pos = _read_v3_scalar(raw, pos, 8)
+                _maker_fee, pos = _read_v3_scalar(raw, pos, 32)
+                _taker_fee, pos = _read_v3_scalar(raw, pos, 32)
+                if eff_lots > unfilled:
+                    raise ValueError("fills exceed placement")
+                unfilled -= eff_lots
+                if maker_remaining > 0 and unfilled > 0:
+                    raise ValueError("non-exhausting fill")
+                fill_makers.append(f"0x{maker_order_id:064x}")
+            elif kind == 1:
+                # Expired maker removed while matching; does not consume taker quantity.
+                pass
+            else:
+                raise ValueError("unknown match effect kind")
+        if effect_count == 0 and resting_lots == placed_lots:
+            raise ValueError("redundant match section")
+        if resting_lots != 0 and resting_lots != unfilled:
+            raise ValueError("invalid resting quantity")
+    return order_id, fill_makers, pos
+
+
+def decode_batch_outcome_v2(topics, data):
+    """Strictly decode canonical `ExchangeBatchOutcomeV2(bytes)` raw event bytes."""
+    if len(topics) != 1 or topics[0].lower() != BATCH_OUTCOME_V2_TOPIC:
+        return None
+    raw = _decode_hex_bytes(data)
+    if raw is None or len(raw) < 54:
+        return None
     # Layout: result_hash(32) | principal(20) | count(u16 BE) | [tag(1) | reason(u16 BE) | value(32)] * count
-    if len(payload) < 54:
-        return None
-    count = int.from_bytes(payload[52:54], "big")
-    if count == 0 or len(payload) != 54 + count * 35:
+    count = int.from_bytes(raw[52:54], "big")
+    if count == 0 or len(raw) != 54 + count * 35:
         return None
     outcomes = {}
     order_ids = set()
     for idx in range(count):
         off = 54 + idx * 35
-        tag = payload[off]
-        if tag not in (1, 2, 3):
+        tag = raw[off]
+        if tag not in VALID_ACTION_TAGS_V2:
             return None
-        reason = int.from_bytes(payload[off + 1:off + 3], "big")
-        accepted = reason == 0
-        outcomes[idx] = accepted
-        if accepted and tag == 1:
-            order_ids.add("0x" + payload[off + 3:off + 35].hex())
-    return outcomes, order_ids, None
-
-
-def decode_batch_outcome_v2(data):
-    """Decode `ExchangeBatchOutcomeV2(bytes)` from raw or ABI-wrapped bytes."""
-    raw = _decode_hex_bytes(data)
-    if raw is None:
-        return None
-    parsed = _parse_batch_outcome_v2_payload(raw)
-    if parsed is not None:
-        return parsed
-    unwrapped = _unwrap_abi_bytes(raw)
-    return _parse_batch_outcome_v2_payload(unwrapped) if unwrapped is not None else None
-
-
-def _parse_compact_batch_log_v3_payload(payload):
-    # Variant 1: magic "DXL3"(4) | version(1 == 3) | flags(1) | action_count(2) |
-    #            accepted(2) | rejected(2) | fills(2) | bitmap(ceil(N/8))
-    if len(payload) >= 14 and payload[:4] == b"DXL3":
-        if payload[4] != 3:
-            return None
-        action_count = int.from_bytes(payload[6:8], "big")
-        accepted = int.from_bytes(payload[8:10], "big")
-        rejected = int.from_bytes(payload[10:12], "big")
-        fills = int.from_bytes(payload[12:14], "big")
-        if action_count == 0 or accepted + rejected != action_count:
-            return None
-        outcomes = _decode_bitmap_outcomes(payload[14:], action_count, accepted)
-        return (outcomes, set(), fills) if outcomes is not None else None
-
-    if len(payload) < 54:
-        return None
-    action_count = int.from_bytes(payload[52:54], "big")
-    if action_count == 0:
-        return None
-
-    # Variant 2: result_hash(32) | principal(20) | action_count(2) |
-    #            accepted(2) | rejected(2) | fills(2) | bitmap(ceil(N/8))
-    bitmap_bytes = (action_count + 7) // 8
-    if len(payload) == 60 + bitmap_bytes:
-        accepted = int.from_bytes(payload[54:56], "big")
-        rejected = int.from_bytes(payload[56:58], "big")
-        fills = int.from_bytes(payload[58:60], "big")
-        if accepted + rejected != action_count:
-            return None
-        outcomes = _decode_bitmap_outcomes(payload[60:], action_count, accepted)
-        return (outcomes, set(), fills) if outcomes is not None else None
-
-    # Variant 3: result_hash(32) | principal(20) | action_count(2) |
-    #            [tag(1) | reason(2) | result_id_u64(8)] * action_count
-    if len(payload) == 54 + action_count * 11:
-        outcomes = {}
-        order_ids = set()
-        for idx in range(action_count):
-            off = 54 + idx * 11
-            tag = payload[off]
-            if tag not in (1, 2, 3):
+        reason = int.from_bytes(raw[off + 1:off + 3], "big")
+        if reason == 0:
+            outcomes[idx] = True
+            if tag in (1, 4):
+                order_ids.add("0x" + raw[off + 3:off + 35].hex())
+        else:
+            if reason not in VALID_REASON_CODES_V2:
                 return None
-            reason = int.from_bytes(payload[off + 1:off + 3], "big")
-            result_id = int.from_bytes(payload[off + 3:off + 11], "big")
-            accepted = reason == 0
-            outcomes[idx] = accepted
-            if accepted and tag == 1:
-                order_ids.add(f"0x{result_id:064x}")
-        return outcomes, order_ids, None
-
-    return None
+            outcomes[idx] = False
+    return outcomes, order_ids
 
 
-def decode_compact_batch_log_v3(data):
-    """Decode `ExchangeCompactBatchLogV3(bytes)` from raw or ABI-wrapped bytes."""
-    raw = _decode_hex_bytes(data)
-    if raw is None:
+def decode_compact_batch_log_v3(topics, data):
+    """Strictly decode canonical `ExchangeCompactBatchLogV3(bytes)` aligned with
+    `diesis-exchange-wire/src/logs_v2/compact_batch_v3.rs`."""
+    if len(topics) != 2 or topics[0].lower() != COMPACT_BATCH_LOG_V3_TOPIC:
         return None
-    parsed = _parse_compact_batch_log_v3_payload(raw)
-    if parsed is not None:
-        return parsed
-    unwrapped = _unwrap_abi_bytes(raw)
-    return _parse_compact_batch_log_v3_payload(unwrapped) if unwrapped is not None else None
+    if not WORD.fullmatch(topics[1]) or int(topics[1][2:26], 16) != 0:
+        return None
+    raw = _decode_hex_bytes(data)
+    if raw is None or len(raw) < 36:
+        return None
+    if raw[0] != 1:
+        return None
+    market_count = raw[33]
+    action_count = int.from_bytes(raw[34:36], "big")
+    if not (1 <= market_count <= COMPACT_V3_MAX_MARKETS) or action_count == 0:
+        return None
+    pos = 36
+    if len(raw) - pos < market_count * 32 + action_count * 4:
+        return None
+    market_table = []
+    seen_markets = set()
+    for _ in range(market_count):
+        market = raw[pos:pos + 32]
+        pos += 32
+        if market == b"\x00" * 32 or market in seen_markets:
+            return None
+        seen_markets.add(market)
+        market_table.append(market)
 
+    outcomes = {}
+    order_ids = set()
+    fills = {}
+    all_makers = []
+    used_markets = set()
+
+    try:
+        for idx in range(action_count):
+            if pos + 2 > len(raw):
+                return None
+            head = raw[pos]
+            market_idx = raw[pos + 1]
+            pos += 2
+            action_tag = head & 0x07
+            if action_tag not in (1, 2, 3, 4) or market_idx >= market_count:
+                return None
+            used_markets.add(market_idx)
+
+            if head & 0x08:
+                if head & ~0x1F:
+                    return None
+                if pos + 2 > len(raw):
+                    return None
+                reason = int.from_bytes(raw[pos:pos + 2], "big")
+                pos += 2
+                if reason not in VALID_REASON_CODES_V2:
+                    return None
+                if not (head & 0x10):
+                    ctx_int, pos = _read_v3_scalar(raw, pos, 32)
+                    if ctx_int.to_bytes(32, "big") == market_table[market_idx]:
+                        return None
+                outcomes[idx] = False
+            elif action_tag == 1:
+                if head & ~0x77:
+                    return None
+                order_id, fill_makers, pos = _read_v3_place(head, raw, pos)
+                outcomes[idx] = True
+                oid_hex = f"0x{order_id:064x}"
+                order_ids.add(oid_hex)
+                if fill_makers:
+                    fills.setdefault(oid_hex, []).extend(fill_makers)
+                    all_makers.extend(fill_makers)
+            elif action_tag in (2, 3):
+                if head & ~0x37:
+                    return None
+                _cancel_id, pos = _read_v3_cancel(raw, pos)
+                outcomes[idx] = True
+            else:
+                if head & ~0x77:
+                    return None
+                if pos >= len(raw):
+                    return None
+                leg = raw[pos]
+                pos += 1
+                if leg & ~0x03:
+                    return None
+                cancel_id, pos = _read_v3_cancel(raw, pos)
+                place_id, fill_makers, pos = _read_v3_place(head, raw, pos)
+                if cancel_id == place_id:
+                    return None
+                outcomes[idx] = True
+                oid_hex = f"0x{place_id:064x}"
+                order_ids.add(oid_hex)
+                if fill_makers:
+                    fills.setdefault(oid_hex, []).extend(fill_makers)
+                    all_makers.extend(fill_makers)
+    except ValueError:
+        return None
+
+    if pos != len(raw) or len(used_markets) != market_count:
+        return None
+    return outcomes, order_ids, fills, all_makers
 
 
 def rpc(url, method, params=(), timeout=5):
@@ -243,29 +336,49 @@ def parse_receipts(raw, orderbook=False, block_hash=None):
             invalid = False
             fills = {}
             order_ids = set()
-            seen_legacy = False
-            seen_compact = False
-            compact_fill_count = None
+            seen_legacy_outcomes = False
+            seen_legacy_effects = False
+            seen_v2_outcome = False
+            seen_v3_compact = False
+            v3_makers = []
             for log in r.get("logs") or ():
                 topics = log.get("topics") or ()
                 if log.get("address", "").lower() != SPOT_BOOK.lower() or not topics:
                     continue
                 topic = topics[0].lower()
-                if topic in (BATCH_OUTCOME_V2_TOPIC, COMPACT_BATCH_LOG_V3_TOPIC):
-                    if len(topics) != 1 or seen_compact or seen_legacy:
+                if topic == BATCH_OUTCOME_V2_TOPIC:
+                    if seen_v2_outcome or seen_v3_compact or seen_legacy_outcomes:
                         invalid = True
                         continue
-                    decoded = (decode_batch_outcome_v2(log.get("data", ""))
-                               if topic == BATCH_OUTCOME_V2_TOPIC
-                               else decode_compact_batch_log_v3(log.get("data", "")))
+                    decoded = decode_batch_outcome_v2(topics, log.get("data", ""))
                     if decoded is None:
                         invalid = True
                         continue
-                    seen_compact = True
-                    batch_outcomes, batch_order_ids, batch_fills = decoded
+                    seen_v2_outcome = True
+                    batch_outcomes, batch_order_ids = decoded
                     outcomes.update(batch_outcomes)
                     order_ids.update(batch_order_ids)
-                    compact_fill_count = batch_fills
+                    continue
+                if topic == COMPACT_BATCH_LOG_V3_TOPIC:
+                    if seen_v3_compact or seen_v2_outcome or seen_legacy_outcomes or seen_legacy_effects:
+                        invalid = True
+                        continue
+                    decoded = decode_compact_batch_log_v3(topics, log.get("data", ""))
+                    if decoded is None:
+                        invalid = True
+                        continue
+                    seen_v3_compact = True
+                    batch_outcomes, batch_order_ids, batch_fills, batch_makers = decoded
+                    outcomes.update(batch_outcomes)
+                    order_ids.update(batch_order_ids)
+                    for taker_id, maker_ids in batch_fills.items():
+                        fills.setdefault(taker_id, []).extend(maker_ids)
+                    v3_makers.extend(batch_makers)
+                    continue
+                if topic == L3_MUTATION_TOPIC:
+                    seen_legacy_effects = True
+                    if seen_v3_compact:
+                        invalid = True
                     continue
                 if topic not in (TRADE_FILL_TOPIC, ACTION_ACCEPTED_TOPIC, ACTION_REJECTED_TOPIC):
                     continue
@@ -273,12 +386,16 @@ def parse_receipts(raw, orderbook=False, block_hash=None):
                     invalid = True
                     continue
                 if topic == TRADE_FILL_TOPIC:
+                    seen_legacy_effects = True
+                    if seen_v3_compact:
+                        invalid = True
+                        continue
                     fills.setdefault(topics[3].lower(), []).append(topics[2].lower())
                     continue
-                if seen_compact:
+                if seen_v2_outcome or seen_v3_compact:
                     invalid = True
                     continue
-                seen_legacy = True
+                seen_legacy_outcomes = True
                 index = int(topics[2], 16)
                 accepted = topic == ACTION_ACCEPTED_TOPIC
                 # The generator sets clientActionId to bytes16(index + 1).
@@ -293,15 +410,15 @@ def parse_receipts(raw, orderbook=False, block_hash=None):
                 outcomes[index] = accepted
                 if accepted and int(data[2:66], 16) == 1:
                     order_ids.add("0x" + data[-64:].lower())
+            if seen_v3_compact and not invalid:
+                out[tx_hash]["makers"] = v3_makers
             out[tx_hash]["action_outcomes"] = None if invalid else outcomes
-            if compact_fill_count is not None and not fills:
-                out[tx_hash]["complete_takers"] = (
-                    not invalid and compact_fill_count == 2 * sum(outcomes.values())
-                )
-            else:
-                out[tx_hash]["complete_takers"] = (len(order_ids) == sum(outcomes.values())
-                                                   and fills.keys() == order_ids
-                                                   and all(len(ids) == 2 == len(set(ids)) for ids in fills.values()))
+            out[tx_hash]["complete_takers"] = (
+                not invalid
+                and len(order_ids) == sum(outcomes.values())
+                and fills.keys() == order_ids
+                and all(len(ids) == 2 == len(set(ids)) for ids in fills.values())
+            )
     return out
 
 
