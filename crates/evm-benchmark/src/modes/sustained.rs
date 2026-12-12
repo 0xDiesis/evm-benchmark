@@ -6,8 +6,8 @@ use crate::signing::BatchSigner;
 use crate::submission::rpc::SubmitError;
 use crate::submission::{BlockTracker, LatencyTracker, Submitter};
 use crate::types::{
-    Mix, SubmissionErrorSummary, SustainedResult, TestMode, TransactionType, WindowEntry,
-    benchmark_validity, merge_submission_error_summaries,
+    Mix, SignedTxWithMetadata, SubmissionErrorSummary, SustainedResult, TestMode, TransactionType,
+    WindowEntry, benchmark_validity, merge_submission_error_summaries,
 };
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
@@ -596,7 +596,17 @@ struct WorkerAccounting {
     ambiguous_errors: u32,
     deadline_aborted: u32,
     blocked_senders: HashSet<Address>,
+    /// Set once any `SpotBatchTake` in this partition fails, is rejected, becomes ambiguous,
+    /// is skipped due to a blocked taker sender, or maker replenishment hits the unaccepted
+    /// taker skew cap. Halts further `SpotBatch` / `SpotBatchTake` dispatch so active orders
+    /// stay strictly within the validated `MAX_ACTIVE_ORDERS_PER_MARKET` bound.
+    taker_halted: bool,
+    /// Accepted `SpotBatch` txs ahead of accepted `SpotBatchTake` txs in this partition.
+    unpaired_spot_batches: usize,
 }
+
+const MAX_UNPAIRED_SPOT_BATCHES: usize = crate::generators::orderbook::MAX_ACTIVE_SKEW_CYCLES
+    * crate::generators::orderbook::MAX_SPOT_BATCHES_PER_CYCLE;
 
 fn is_spot_method(method: TransactionType) -> bool {
     matches!(
@@ -609,12 +619,124 @@ fn is_spot_method(method: TransactionType) -> bool {
     )
 }
 
+fn is_spot_batch_method(method: TransactionType) -> bool {
+    matches!(
+        method,
+        TransactionType::SpotBatch | TransactionType::SpotBatchTake
+    )
+}
+
+/// Filter a worker batch before dispatch to preserve per-sender nonce integrity and
+/// taker-linked active-order bounds.
+fn filter_partition_batch(
+    in_window: Vec<SignedTxWithMetadata>,
+    acct: &mut WorkerAccounting,
+    attempted_count: &AtomicU32,
+    error_count: &AtomicU32,
+    metrics: &MetricsExporter,
+) -> Vec<SignedTxWithMetadata> {
+    let mut candidates = Vec::with_capacity(in_window.len());
+    let mut skipped_blocked = 0u32;
+    for tx in in_window {
+        if acct.blocked_senders.contains(&tx.sender) {
+            skipped_blocked += 1;
+            if tx.method == TransactionType::SpotBatchTake {
+                acct.taker_halted = true;
+            }
+        } else {
+            candidates.push(tx);
+        }
+    }
+
+    let mut batch_txs = Vec::with_capacity(candidates.len());
+    let mut skipped_taker_halted = 0u32;
+    let mut skipped_taker_stall = 0u32;
+
+    if acct.taker_halted {
+        for tx in candidates {
+            if is_spot_batch_method(tx.method) {
+                skipped_taker_halted += 1;
+            } else {
+                batch_txs.push(tx);
+            }
+        }
+    } else {
+        let cand_makers = candidates
+            .iter()
+            .filter(|tx| tx.method == TransactionType::SpotBatch)
+            .count();
+        let cand_takers = candidates
+            .iter()
+            .filter(|tx| tx.method == TransactionType::SpotBatchTake)
+            .count();
+        let taker_credit =
+            cand_takers.saturating_mul(crate::generators::orderbook::MAX_SPOT_BATCHES_PER_CYCLE);
+        let projected_unpaired = acct
+            .unpaired_spot_batches
+            .saturating_add(cand_makers)
+            .saturating_sub(taker_credit);
+
+        if cand_makers > 0 && projected_unpaired > MAX_UNPAIRED_SPOT_BATCHES {
+            let mut maker_budget = MAX_UNPAIRED_SPOT_BATCHES
+                .saturating_add(taker_credit)
+                .saturating_sub(acct.unpaired_spot_batches);
+            for tx in candidates {
+                if tx.method == TransactionType::SpotBatch {
+                    if maker_budget > 0 {
+                        maker_budget -= 1;
+                        batch_txs.push(tx);
+                    } else {
+                        skipped_taker_stall += 1;
+                    }
+                } else {
+                    batch_txs.push(tx);
+                }
+            }
+            // Halt subsequent spot-batch replenishment once the skew cap trips so skipped
+            // maker nonces can never cause later nonce gaps or unbounded active depth.
+            acct.taker_halted = true;
+        } else {
+            batch_txs = candidates;
+        }
+    }
+
+    if skipped_blocked > 0 {
+        attempted_count.fetch_add(skipped_blocked, Ordering::Relaxed);
+        error_count.fetch_add(skipped_blocked, Ordering::Relaxed);
+        metrics.inc_transactions_failed(skipped_blocked as u64);
+        acct.errors.push(SubmissionErrorSummary::new(
+            "sender halted after rejected or ambiguous nonce",
+            skipped_blocked,
+        ));
+    }
+    if skipped_taker_halted > 0 {
+        attempted_count.fetch_add(skipped_taker_halted, Ordering::Relaxed);
+        error_count.fetch_add(skipped_taker_halted, Ordering::Relaxed);
+        metrics.inc_transactions_failed(skipped_taker_halted as u64);
+        acct.errors.push(SubmissionErrorSummary::new(
+            "partition makers halted after taker failure or ambiguity",
+            skipped_taker_halted,
+        ));
+    }
+    if skipped_taker_stall > 0 {
+        attempted_count.fetch_add(skipped_taker_stall, Ordering::Relaxed);
+        error_count.fetch_add(skipped_taker_stall, Ordering::Relaxed);
+        metrics.inc_transactions_failed(skipped_taker_stall as u64);
+        acct.errors.push(SubmissionErrorSummary::new(
+            "partition makers halted after taker stall",
+            skipped_taker_stall,
+        ));
+    }
+
+    batch_txs
+}
+
 /// Record outcomes from one single-tx or batched RPC dispatch.
 ///
 /// Returns `Ok(true)` if the measurement deadline expired and the worker must stop.
 #[allow(clippy::too_many_arguments)]
 fn record_partitioned_outcome(
-    batch_senders: &[Address],
+    batch_txs: &[(Address, TransactionType)],
     submit_time: Instant,
     submit_wall: SystemTime,
     outcome: Result<crate::submission::rpc::SubmissionResult>,
@@ -626,7 +748,11 @@ fn record_partitioned_outcome(
     record_submit_log: bool,
     acct: &mut WorkerAccounting,
 ) -> Result<bool> {
-    let batch_len = batch_senders.len() as u32;
+    let batch_len = batch_txs.len() as u32;
+    let expected_takers = batch_txs
+        .iter()
+        .filter(|(_, method)| *method == TransactionType::SpotBatchTake)
+        .count();
     match outcome {
         Ok(result) => {
             let attempted_in_batch = batch_len.saturating_sub(
@@ -638,6 +764,26 @@ fn record_partitioned_outcome(
             let accepted = result.accepted_txs.len() as u32;
             let actual_submit_time = result.dispatched_at.unwrap_or(submit_time);
             let actual_submit_wall = result.dispatched_wall.unwrap_or(submit_wall);
+            let accepted_makers = result
+                .accepted_txs
+                .iter()
+                .filter(|tx| tx.method == TransactionType::SpotBatch)
+                .count();
+            let accepted_takers = result
+                .accepted_txs
+                .iter()
+                .filter(|tx| tx.method == TransactionType::SpotBatchTake)
+                .count();
+            if accepted_takers < expected_takers {
+                acct.taker_halted = true;
+            }
+            acct.unpaired_spot_batches = acct
+                .unpaired_spot_batches
+                .saturating_add(accepted_makers)
+                .saturating_sub(
+                    accepted_takers
+                        .saturating_mul(crate::generators::orderbook::MAX_SPOT_BATCHES_PER_CYCLE),
+                );
             if accepted > 0 {
                 if result
                     .accepted_txs
@@ -720,7 +866,11 @@ fn record_partitioned_outcome(
                 error_count.fetch_add(*count, Ordering::Relaxed);
                 acct.ambiguous_errors = acct.ambiguous_errors.saturating_add(*count);
                 acct.deadline_aborted = acct.deadline_aborted.saturating_add(*count);
-                acct.blocked_senders.extend(batch_senders.iter().copied());
+                acct.blocked_senders
+                    .extend(batch_txs.iter().map(|(sender, _)| *sender));
+                if expected_takers > 0 {
+                    acct.taker_halted = true;
+                }
                 acct.errors
                     .push(SubmissionErrorSummary::new(e.to_string(), *count));
                 Ok(true)
@@ -730,7 +880,11 @@ fn record_partitioned_outcome(
                 metrics.inc_transactions_failed(*count as u64);
                 error_count.fetch_add(*count, Ordering::Relaxed);
                 acct.ambiguous_errors = acct.ambiguous_errors.saturating_add(*count);
-                acct.blocked_senders.extend(batch_senders.iter().copied());
+                acct.blocked_senders
+                    .extend(batch_txs.iter().map(|(sender, _)| *sender));
+                if expected_takers > 0 {
+                    acct.taker_halted = true;
+                }
                 acct.errors
                     .push(SubmissionErrorSummary::new(e.to_string(), *count));
                 Ok(false)
@@ -739,7 +893,11 @@ fn record_partitioned_outcome(
                 attempted_count.fetch_add(batch_len, Ordering::Relaxed);
                 metrics.inc_transactions_failed(batch_len as u64);
                 error_count.fetch_add(batch_len, Ordering::Relaxed);
-                acct.blocked_senders.extend(batch_senders.iter().copied());
+                acct.blocked_senders
+                    .extend(batch_txs.iter().map(|(sender, _)| *sender));
+                if expected_takers > 0 {
+                    acct.taker_halted = true;
+                }
                 acct.errors
                     .push(SubmissionErrorSummary::new(e.to_string(), batch_len));
                 Ok(false)
@@ -866,25 +1024,25 @@ async fn run_partitioned_worker(
                 acct.deadline_aborted = acct.deadline_aborted.saturating_add(1);
                 break;
             }
-            if acct.blocked_senders.contains(&signed_tx.sender) {
-                attempted_count.fetch_add(1, Ordering::Relaxed);
-                error_count.fetch_add(1, Ordering::Relaxed);
-                metrics.inc_transactions_failed(1);
-                acct.errors.push(SubmissionErrorSummary::new(
-                    "sender halted after rejected or ambiguous nonce",
-                    1,
-                ));
+            let mut filtered = filter_partition_batch(
+                vec![signed_tx],
+                &mut acct,
+                &attempted_count,
+                &error_count,
+                &metrics,
+            );
+            let Some(signed_tx) = filtered.pop() else {
                 continue;
-            }
+            };
 
-            let sender = signed_tx.sender;
+            let tx_info = [(signed_tx.sender, signed_tx.method)];
             let submit_time = Instant::now();
             let submit_wall = SystemTime::now();
             let outcome = dispatcher
                 .submit_single_with_deadline(signed_tx, Some(std_deadline))
                 .await;
             let expired = record_partitioned_outcome(
-                &[sender],
+                &tx_info,
                 submit_time,
                 submit_wall,
                 outcome,
@@ -932,38 +1090,27 @@ async fn run_partitioned_worker(
                 break;
             }
 
-            // Preserve sender nonce integrity: never transmit a higher nonce for a sender
-            // whose earlier nonce was rejected (pool-full/RPC error) or left ambiguous.
-            let mut batch_txs = Vec::with_capacity(in_window.len());
-            let mut skipped_count = 0u32;
-            for tx in in_window {
-                if acct.blocked_senders.contains(&tx.sender) {
-                    skipped_count += 1;
-                } else {
-                    batch_txs.push(tx);
-                }
-            }
-            if skipped_count > 0 {
-                attempted_count.fetch_add(skipped_count, Ordering::Relaxed);
-                error_count.fetch_add(skipped_count, Ordering::Relaxed);
-                metrics.inc_transactions_failed(skipped_count as u64);
-                acct.errors.push(SubmissionErrorSummary::new(
-                    "sender halted after rejected or ambiguous nonce",
-                    skipped_count,
-                ));
-            }
+            // Preserve sender nonce integrity and taker-linked active-order bounds.
+            let batch_txs = filter_partition_batch(
+                in_window,
+                &mut acct,
+                &attempted_count,
+                &error_count,
+                &metrics,
+            );
             if batch_txs.is_empty() {
                 continue;
             }
 
-            let batch_senders: Vec<Address> = batch_txs.iter().map(|tx| tx.sender).collect();
+            let batch_info: Vec<(Address, TransactionType)> =
+                batch_txs.iter().map(|tx| (tx.sender, tx.method)).collect();
             let submit_time = Instant::now();
             let submit_wall = SystemTime::now();
             let outcome = dispatcher
                 .submit_batch_with_deadline(batch_txs, Some(std_deadline))
                 .await;
             let expired = record_partitioned_outcome(
-                &batch_senders,
+                &batch_info,
                 submit_time,
                 submit_wall,
                 outcome,
@@ -2438,5 +2585,198 @@ mod tests {
         assert_eq!(output.ambiguous_errors, 2);
         // 2 in-flight aborted + 6 remaining in-window scheduled txs.
         assert_eq!(output.deadline_aborted, 8);
+    }
+
+    #[tokio::test]
+    async fn partitioned_worker_halts_makers_after_taker_failure() {
+        let server = MockServer::start().await;
+        // 5 cycles x 5 txs (4 SpotBatch + 1 SpotBatchTake per cycle) = 25 txs.
+        let mut txs = Vec::with_capacity(25);
+        for cycle in 0..5u64 {
+            for step in 0..5u64 {
+                let idx = cycle * 5 + step;
+                let mut tx = sample_signed_tx(cycle + 1);
+                tx.sender = Address::with_last_byte((step as u8) + 1);
+                tx.hash = B256::with_last_byte((idx as u8) + 1);
+                tx.method = if step == 4 {
+                    TransactionType::SpotBatchTake
+                } else {
+                    TransactionType::SpotBatch
+                };
+                txs.push(tx);
+            }
+        }
+        let hashes: Vec<B256> = txs.iter().map(|tx| tx.hash).collect();
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_for_mock = calls.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let items = body.as_array().expect("JSON-RPC batch array");
+                let call_idx = calls_for_mock.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(items.len(), 5);
+                let base = (call_idx as usize) * 5;
+                if call_idx == 0 {
+                    // Cycle 0: all 4 makers and 1 taker accepted.
+                    let resp: Vec<_> = (0..5)
+                        .map(|i| {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": i,
+                                "result": format!("{:?}", hashes[base + i])
+                            })
+                        })
+                        .collect();
+                    ResponseTemplate::new(200).set_body_json(resp)
+                } else {
+                    // Cycle 1: 4 makers accepted, taker (id=4) rejected!
+                    let mut resp: Vec<_> = (0..4)
+                        .map(|i| {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": i,
+                                "result": format!("{:?}", hashes[base + i])
+                            })
+                        })
+                        .collect();
+                    resp.push(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "error": {"code": -32000, "message": "taker rejected"}
+                    }));
+                    ResponseTemplate::new(200).set_body_json(resp)
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let tracker = Arc::new(LatencyTracker::new());
+        let attempted = Arc::new(AtomicU32::new(0));
+        let sent = Arc::new(AtomicU32::new(0));
+        let errors = Arc::new(AtomicU32::new(0));
+        let output = run_partitioned_worker(
+            make_submitter(&server.uri()),
+            tracker,
+            attempted.clone(),
+            sent.clone(),
+            errors.clone(),
+            test_metrics(),
+            Duration::from_secs(5),
+            10_000.0,
+            Instant::now(),
+            SignedPool::ready(txs),
+            5,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Only cycles 0 and 1 hit the wire; cycles 2..4 (15 txs) are halted locally.
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(attempted.load(Ordering::Acquire), 25);
+        assert_eq!(sent.load(Ordering::Acquire), 9);
+        assert_eq!(errors.load(Ordering::Acquire), 16);
+        assert!(
+            output
+                .errors
+                .iter()
+                .any(|e| e.message.contains("taker failure or ambiguity")),
+            "expected taker-halted error summary, got {:?}",
+            output.errors
+        );
+    }
+
+    #[tokio::test]
+    async fn partitioned_worker_halts_makers_when_takers_stall() {
+        for rpc_batch_size in [1usize, 4usize] {
+            let server = MockServer::start().await;
+            // 30 maker-only SpotBatch txs with zero takers (simulates stalled taker stream).
+            let txs: Vec<_> = (0..30u64)
+                .map(|i| {
+                    let mut tx = sample_signed_tx(i / 4 + 1);
+                    tx.sender = Address::with_last_byte(((i % 4) as u8) + 0x10);
+                    tx.hash = B256::with_last_byte((i as u8) + 1);
+                    tx.method = TransactionType::SpotBatch;
+                    tx
+                })
+                .collect();
+            let hashes: Vec<B256> = txs.iter().map(|tx| tx.hash).collect();
+
+            let accepted_wire_txs = Arc::new(AtomicU32::new(0));
+            let accepted_for_mock = accepted_wire_txs.clone();
+            Mock::given(method("POST"))
+                .respond_with(move |request: &Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    if let Some(items) = body.as_array() {
+                        let start_idx = accepted_for_mock
+                            .fetch_add(items.len() as u32, Ordering::Relaxed)
+                            as usize;
+                        let resp: Vec<_> = (0..items.len())
+                            .map(|i| {
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": i,
+                                    "result": format!("{:?}", hashes[start_idx + i])
+                                })
+                            })
+                            .collect();
+                        ResponseTemplate::new(200).set_body_json(resp)
+                    } else {
+                        let idx = accepted_for_mock.fetch_add(1, Ordering::Relaxed) as usize;
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": format!("{:?}", hashes[idx])
+                        }))
+                    }
+                })
+                .mount(&server)
+                .await;
+
+            let tracker = Arc::new(LatencyTracker::new());
+            let attempted = Arc::new(AtomicU32::new(0));
+            let sent = Arc::new(AtomicU32::new(0));
+            let errors = Arc::new(AtomicU32::new(0));
+            let output = run_partitioned_worker(
+                make_submitter(&server.uri()),
+                tracker,
+                attempted.clone(),
+                sent.clone(),
+                errors.clone(),
+                test_metrics(),
+                Duration::from_secs(5),
+                10_000.0,
+                Instant::now(),
+                SignedPool::ready(txs),
+                rpc_batch_size,
+                false,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                accepted_wire_txs.load(Ordering::Relaxed) as usize,
+                MAX_UNPAIRED_SPOT_BATCHES,
+                "rpc_batch_size={rpc_batch_size} must halt makers strictly at skew cap"
+            );
+            assert_eq!(
+                sent.load(Ordering::Acquire) as usize,
+                MAX_UNPAIRED_SPOT_BATCHES
+            );
+            assert_eq!(attempted.load(Ordering::Acquire), 30);
+            assert_eq!(
+                errors.load(Ordering::Acquire) as usize,
+                30 - MAX_UNPAIRED_SPOT_BATCHES
+            );
+            assert!(
+                output
+                    .errors
+                    .iter()
+                    .any(|e| e.message.contains("taker stall")),
+                "expected taker stall summary for rpc_batch_size={rpc_batch_size}, got {:?}",
+                output.errors
+            );
+        }
     }
 }

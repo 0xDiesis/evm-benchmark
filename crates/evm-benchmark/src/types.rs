@@ -291,6 +291,16 @@ pub struct BurstResult {
     /// Transactions rejected by RPC/txpool or missing a valid JSON-RPC response.
     #[serde(default)]
     pub failed: u32,
+    /// Transactions rejected explicitly due to a full transaction pool.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pool_full_errors: u32,
+    /// Transactions with ambiguous transport or protocol outcomes (mid-flight
+    /// disconnect, malformed HTTP 2xx body, missing batch response ID, or in-flight deadline).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ambiguous_errors: u32,
+    /// Scheduled in-window transactions aborted or left unsent when the measurement deadline expired.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub deadline_aborted: u32,
     /// Included and not reverted: successful plus status unknown.
     pub confirmed: u32,
     pub pending: u32,
@@ -409,6 +419,9 @@ impl SustainedResult {
             submitted: self.sent,
             accepted: self.accepted,
             failed: self.errors,
+            pool_full_errors: self.pool_full_errors,
+            ambiguous_errors: self.ambiguous_errors,
+            deadline_aborted: self.deadline_aborted,
             confirmed: self.confirmed,
             pending: self.pending,
             outcomes: self.outcomes,
@@ -807,6 +820,9 @@ mod tests {
             submitted: 1000,
             accepted: 1000,
             failed: 0,
+            pool_full_errors: 0,
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
             confirmed: 950,
             pending: 50,
             outcomes: Default::default(),
@@ -856,6 +872,9 @@ mod tests {
                 submitted: 500,
                 accepted: 500,
                 failed: 0,
+                pool_full_errors: 0,
+                ambiguous_errors: 0,
+                deadline_aborted: 0,
                 confirmed: 490,
                 pending: 10,
                 outcomes: Default::default(),
@@ -1215,5 +1234,50 @@ mod tests {
             set.insert(std::mem::discriminant(v));
         }
         assert_eq!(set.len(), 7);
+    }
+
+    #[test]
+    fn test_sustained_to_burst_result_preserves_error_counters() {
+        let sr = SustainedResult {
+            attempted: 100,
+            sent: 82,
+            accepted: 82,
+            confirmed: 80,
+            pending: 2,
+            errors: 18,
+            pool_full_errors: 7,
+            ambiguous_errors: 5,
+            deadline_aborted: 6,
+            outcomes: Default::default(),
+            valid: false,
+            invalid_reason: Some("18 submission errors".into()),
+            submission_errors: vec![],
+            load_duration_ms: 10_000,
+            confirm_wait_ms: 1_000,
+            duration_ms: 11_000,
+            actual_tps: 8.0,
+            latency: make_latency_stats(),
+            timeline: vec![],
+            server_metrics: None,
+            per_method: None,
+            validator_health: None,
+        };
+        let br = sr.to_burst_result();
+        assert_eq!(br.attempted, 100);
+        assert_eq!(br.accepted, 82);
+        assert_eq!(br.failed, 18);
+        assert_eq!(br.pool_full_errors, 7);
+        assert_eq!(br.ambiguous_errors, 5);
+        assert_eq!(br.deadline_aborted, 6);
+
+        let value = serde_json::to_value(&br).unwrap();
+        assert_eq!(value["pool_full_errors"], 7);
+        assert_eq!(value["ambiguous_errors"], 5);
+        assert_eq!(value["deadline_aborted"], 6);
+
+        let roundtrip: BurstResult = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip.pool_full_errors, 7);
+        assert_eq!(roundtrip.ambiguous_errors, 5);
+        assert_eq!(roundtrip.deadline_aborted, 6);
     }
 }

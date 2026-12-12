@@ -160,6 +160,7 @@ pub(super) async fn prepare_partitioned(
                             size,
                             specs.len(),
                             max_parts_per_market,
+                            rpc_batch_group,
                         )
                     })
                     .collect();
@@ -169,6 +170,7 @@ pub(super) async fn prepare_partitioned(
                     &part_specs,
                     &part_maker_counts,
                     &part_delays,
+                    rpc_batch_group,
                 )?;
                 rolling_plan = Some(RollingPartitionPlan {
                     partitions,

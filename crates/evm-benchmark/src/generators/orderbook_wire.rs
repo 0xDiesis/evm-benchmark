@@ -499,6 +499,9 @@ pub fn encode_dxa3_wire(actions: &[WireAction], atomicity: u8, flags: u16) -> Re
                     (tif == TIF_GTD) == expiry.is_some(),
                     "DXA3 expiry must be present iff tif == GTD"
                 );
+                if let Some(exp) = expiry {
+                    ensure!(exp > 0, "DXA3 GTD expiry must be > 0");
+                }
                 let packed_flags = pack_dxa3_place_flags(side, tif, post_only, pricing_v1)?;
                 wire.push(DXA3_TAG_PLACE);
                 wire.push(market_idx);
@@ -514,6 +517,10 @@ pub fn encode_dxa3_wire(actions: &[WireAction], atomicity: u8, flags: u16) -> Re
             WireAction::CancelOrderId {
                 compact_order_id, ..
             } => {
+                ensure!(
+                    compact_order_id > 0,
+                    "DXA3 CancelByOrderId order_id must be > 0"
+                );
                 wire.push(DXA3_TAG_CANCEL_ORDER_ID);
                 wire.push(market_idx);
                 wire.extend_from_slice(&compact_order_id.to_be_bytes());
@@ -521,6 +528,10 @@ pub fn encode_dxa3_wire(actions: &[WireAction], atomicity: u8, flags: u16) -> Re
             WireAction::CancelClientOrderId {
                 compact_client_id, ..
             } => {
+                ensure!(
+                    compact_client_id > 0,
+                    "DXA3 CancelByClientOrderId client_order_id must be > 0"
+                );
                 wire.push(DXA3_TAG_CANCEL_CLIENT_ID);
                 wire.push(market_idx);
                 wire.extend_from_slice(&compact_client_id.to_be_bytes());
@@ -539,6 +550,7 @@ pub fn encode_dxa3_wire(actions: &[WireAction], atomicity: u8, flags: u16) -> Re
                 new_client_id,
                 ..
             } => {
+                ensure!(cancel_id > 0, "DXA3 CancelReplace cancel_id must be > 0");
                 ensure!(
                     price > 0 && quantity > 0,
                     "DXA3 cancel-replace price/qty must be > 0"
@@ -554,6 +566,9 @@ pub fn encode_dxa3_wire(actions: &[WireAction], atomicity: u8, flags: u16) -> Re
                     (tif == TIF_GTD) == expiry.is_some(),
                     "DXA3 expiry must be present iff tif == GTD"
                 );
+                if let Some(exp) = expiry {
+                    ensure!(exp > 0, "DXA3 GTD expiry must be > 0");
+                }
                 let packed_flags =
                     pack_dxa3_replace_flags(cancel_by_client, side, tif, post_only, pricing_v1)?;
                 wire.push(DXA3_TAG_CANCEL_REPLACE);
@@ -710,6 +725,7 @@ pub fn decode_dxa3_wire(wire: &[u8]) -> Result<DecodedDxa3Batch> {
                 let expiry = if tif == TIF_GTD {
                     ensure!(offset + 8 <= wire.len(), "DXA3 truncated Place GTD expiry");
                     let exp = u64::from_be_bytes(wire[offset..offset + 8].try_into().unwrap());
+                    ensure!(exp > 0, "DXA3 Place GTD expiry must be > 0");
                     offset += 8;
                     Some(exp)
                 } else {
@@ -732,6 +748,7 @@ pub fn decode_dxa3_wire(wire: &[u8]) -> Result<DecodedDxa3Batch> {
                 );
                 let order_id =
                     u64::from_be_bytes(wire[offset + 2..offset + 10].try_into().unwrap());
+                ensure!(order_id > 0, "DXA3 CancelByOrderId order_id must be > 0");
                 actions.push(DecodedDxa3Action::CancelByOrderId {
                     market_idx,
                     order_id,
@@ -745,6 +762,10 @@ pub fn decode_dxa3_wire(wire: &[u8]) -> Result<DecodedDxa3Batch> {
                 );
                 let client_id =
                     u64::from_be_bytes(wire[offset + 2..offset + 10].try_into().unwrap());
+                ensure!(
+                    client_id > 0,
+                    "DXA3 CancelByClientOrderId client_order_id must be > 0"
+                );
                 actions.push(DecodedDxa3Action::CancelByClientOrderId {
                     market_idx,
                     client_id,
@@ -772,6 +793,7 @@ pub fn decode_dxa3_wire(wire: &[u8]) -> Result<DecodedDxa3Batch> {
                 }
                 let cancel_id =
                     u64::from_be_bytes(wire[offset + 4..offset + 12].try_into().unwrap());
+                ensure!(cancel_id > 0, "DXA3 CancelReplace cancel_id must be > 0");
                 let new_client_id =
                     u64::from_be_bytes(wire[offset + 12..offset + 20].try_into().unwrap());
                 let price = u64::from_be_bytes(wire[offset + 20..offset + 28].try_into().unwrap());
@@ -787,6 +809,7 @@ pub fn decode_dxa3_wire(wire: &[u8]) -> Result<DecodedDxa3Batch> {
                         "DXA3 truncated CancelReplace GTD expiry"
                     );
                     let exp = u64::from_be_bytes(wire[offset..offset + 8].try_into().unwrap());
+                    ensure!(exp > 0, "DXA3 CancelReplace GTD expiry must be > 0");
                     offset += 8;
                     Some(exp)
                 } else {
@@ -1318,5 +1341,196 @@ mod tests {
         let mut bad_market_idx = valid;
         bad_market_idx[DXA3_HEADER_LEN + 32 + 1] = 1;
         assert!(decode_dxa3_wire(&bad_market_idx).is_err());
+    }
+
+    #[test]
+    fn dxa3_rejects_zero_gtd_expiry_and_zero_cancel_targets() {
+        let m0 = B256::repeat_byte(0x11);
+
+        // Zero GTD expiry on Place (encode & decode).
+        assert!(
+            encode_dxa3_wire(
+                &[WireAction::Place {
+                    market: m0,
+                    side: Side::Buy,
+                    price: 100,
+                    quantity: 1,
+                    take: false,
+                    post_only: true,
+                    tif: TIF_GTD,
+                    expiry: Some(0),
+                    max_fills: 0,
+                    pricing_v1: false,
+                    client_id: None,
+                    compact_client_id: 0,
+                }],
+                DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+                DXA3_FLAG_COMPACT_BATCH_LOG,
+            )
+            .is_err()
+        );
+        let mut valid_gtd_place = encode_dxa3_wire(
+            &[WireAction::Place {
+                market: m0,
+                side: Side::Buy,
+                price: 100,
+                quantity: 1,
+                take: false,
+                post_only: true,
+                tif: TIF_GTD,
+                expiry: Some(42),
+                max_fills: 0,
+                pricing_v1: false,
+                client_id: None,
+                compact_client_id: 0,
+            }],
+            DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+            DXA3_FLAG_COMPACT_BATCH_LOG,
+        )
+        .unwrap();
+        let len = valid_gtd_place.len();
+        valid_gtd_place[len - 8..].fill(0);
+        assert!(decode_dxa3_wire(&valid_gtd_place).is_err());
+
+        // Zero GTD expiry on CancelReplace (encode & decode).
+        assert!(
+            encode_dxa3_wire(
+                &[WireAction::CancelReplace {
+                    market: m0,
+                    cancel_by_client: true,
+                    cancel_id: 7,
+                    side: Side::Sell,
+                    price: 100,
+                    quantity: 1,
+                    post_only: true,
+                    tif: TIF_GTD,
+                    expiry: Some(0),
+                    max_fills: 0,
+                    pricing_v1: false,
+                    new_client_id: 8,
+                }],
+                DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+                DXA3_FLAG_COMPACT_BATCH_LOG,
+            )
+            .is_err()
+        );
+        let mut valid_gtd_replace = encode_dxa3_wire(
+            &[WireAction::CancelReplace {
+                market: m0,
+                cancel_by_client: true,
+                cancel_id: 7,
+                side: Side::Sell,
+                price: 100,
+                quantity: 1,
+                post_only: true,
+                tif: TIF_GTD,
+                expiry: Some(99),
+                max_fills: 0,
+                pricing_v1: false,
+                new_client_id: 8,
+            }],
+            DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+            DXA3_FLAG_COMPACT_BATCH_LOG,
+        )
+        .unwrap();
+        let len = valid_gtd_replace.len();
+        valid_gtd_replace[len - 8..].fill(0);
+        assert!(decode_dxa3_wire(&valid_gtd_replace).is_err());
+
+        // Zero cancel targets on CancelByOrderId, CancelByClientOrderId, and CancelReplace.
+        assert!(
+            encode_dxa3_wire(
+                &[WireAction::CancelOrderId {
+                    market: m0,
+                    order_id: B256::ZERO,
+                    compact_order_id: 0,
+                }],
+                DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+                DXA3_FLAG_COMPACT_BATCH_LOG,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_dxa3_wire(
+                &[WireAction::CancelClientOrderId {
+                    market: m0,
+                    client_id: B256::ZERO,
+                    compact_client_id: 0,
+                }],
+                DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+                DXA3_FLAG_COMPACT_BATCH_LOG,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_dxa3_wire(
+                &[WireAction::CancelReplace {
+                    market: m0,
+                    cancel_by_client: false,
+                    cancel_id: 0,
+                    side: Side::Buy,
+                    price: 100,
+                    quantity: 1,
+                    post_only: true,
+                    tif: TIF_GTC,
+                    expiry: None,
+                    max_fills: 0,
+                    pricing_v1: false,
+                    new_client_id: 8,
+                }],
+                DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+                DXA3_FLAG_COMPACT_BATCH_LOG,
+            )
+            .is_err()
+        );
+
+        let rec = DXA3_HEADER_LEN + 32;
+        let mut zero_cancel_order = encode_dxa3_wire(
+            &[WireAction::CancelOrderId {
+                market: m0,
+                order_id: B256::with_last_byte(1),
+                compact_order_id: 1,
+            }],
+            DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+            DXA3_FLAG_COMPACT_BATCH_LOG,
+        )
+        .unwrap();
+        zero_cancel_order[rec + 2..rec + 10].fill(0);
+        assert!(decode_dxa3_wire(&zero_cancel_order).is_err());
+
+        let mut zero_cancel_client = encode_dxa3_wire(
+            &[WireAction::CancelClientOrderId {
+                market: m0,
+                client_id: B256::with_last_byte(1),
+                compact_client_id: 1,
+            }],
+            DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+            DXA3_FLAG_COMPACT_BATCH_LOG,
+        )
+        .unwrap();
+        zero_cancel_client[rec + 2..rec + 10].fill(0);
+        assert!(decode_dxa3_wire(&zero_cancel_client).is_err());
+
+        let mut zero_replace_cancel = encode_dxa3_wire(
+            &[WireAction::CancelReplace {
+                market: m0,
+                cancel_by_client: false,
+                cancel_id: 7,
+                side: Side::Buy,
+                price: 100,
+                quantity: 1,
+                post_only: true,
+                tif: TIF_GTC,
+                expiry: None,
+                max_fills: 0,
+                pricing_v1: false,
+                new_client_id: 8,
+            }],
+            DXA3_ATOMICITY_CONTINUE_ON_REJECT,
+            DXA3_FLAG_COMPACT_BATCH_LOG,
+        )
+        .unwrap();
+        zero_replace_cancel[rec + 4..rec + 12].fill(0);
+        assert!(decode_dxa3_wire(&zero_replace_cancel).is_err());
     }
 }

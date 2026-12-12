@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -66,6 +66,7 @@ struct MockSinkState {
     rpc_batch_posts: AtomicUsize,
     max_rpc_batch_len: AtomicUsize,
     expected_batch_size: usize,
+    reject_dxa3_takers: AtomicBool,
 }
 
 impl MockSinkState {
@@ -82,6 +83,7 @@ impl MockSinkState {
             rpc_batch_posts: AtomicUsize::new(0),
             max_rpc_batch_len: AtomicUsize::new(0),
             expected_batch_size,
+            reject_dxa3_takers: AtomicBool::new(false),
         }
     }
 }
@@ -311,10 +313,28 @@ fn handle_single_rpc(body: &[u8], state: &MockSinkState) -> Vec<u8> {
     serde_json::to_vec(&resp).unwrap()
 }
 
+fn is_dxa3_taker_raw_tx(raw: &[u8]) -> bool {
+    let Ok(envelope) = TxEnvelope::decode_2718(&mut &raw[..]) else {
+        return false;
+    };
+    let Ok(wire) = abi_unwrap_v2(envelope.input()) else {
+        return false;
+    };
+    let Ok(decoded) = decode_dxa3_wire(wire) else {
+        return false;
+    };
+    matches!(
+        decoded.actions.first(),
+        Some(DecodedDxa3Action::Place { packed_flags, .. })
+            if (packed_flags & DXA3_PACKED_POST_ONLY) == 0
+    )
+}
+
 fn handle_batch_rpc(body: &[u8], conn_id: usize, state: &MockSinkState) -> Vec<u8> {
     let calls: Vec<BatchRpcCall> =
         serde_json::from_slice(body).expect("valid JSON-RPC batch array");
     let len = calls.len();
+    let reject_takers = state.reject_dxa3_takers.load(Ordering::Relaxed);
     state.rpc_batch_posts.fetch_add(1, Ordering::Relaxed);
     state.max_rpc_batch_len.fetch_max(len, Ordering::Relaxed);
 
@@ -328,6 +348,16 @@ fn handle_batch_rpc(body: &[u8], conn_id: usize, state: &MockSinkState) -> Vec<u
         }
         let raw_hex = call.params[0].trim_start_matches("0x");
         let raw = hex::decode(raw_hex).expect("valid batch raw tx hex");
+        if reject_takers && is_dxa3_taker_raw_tx(&raw) {
+            use std::io::Write;
+            write!(
+                out,
+                r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"simulated taker rejection"}}}}"#,
+                call.id
+            )
+            .unwrap();
+            continue;
+        }
         let hash = keccak256(&raw);
         raw_txs.push(raw);
         hashes.push(hash);
@@ -342,13 +372,15 @@ fn handle_batch_rpc(body: &[u8], conn_id: usize, state: &MockSinkState) -> Vec<u
     }
     out.push(b']');
 
-    let seq = state.seq.fetch_add(1, Ordering::Relaxed);
-    state.load_hashes.lock().extend(hashes);
-    state.recorded_batches.lock().push(RecordedBatch {
-        conn_id,
-        seq,
-        raw_txs,
-    });
+    if !raw_txs.is_empty() {
+        let seq = state.seq.fetch_add(1, Ordering::Relaxed);
+        state.load_hashes.lock().extend(hashes);
+        state.recorded_batches.lock().push(RecordedBatch {
+            conn_id,
+            seq,
+            raw_txs,
+        });
+    }
     out
 }
 
@@ -793,9 +825,10 @@ async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
     let rpc_batch_size: u32 = 16;
     let workers: u32 = 16;
     let senders: usize = 256;
-    // Release targets 224,000 offered actions/s (3,500 tx/s * 64 actions/tx);
+    // Release targets 212,992 offered actions/s (3,328 tx/s * 64 actions/tx; exact multiple of
+    // 16 workers * 16 rpc_batch_size so every worker finishes cleanly ahead of the 3s deadline);
     // debug builds pace the 256-tx correctness run over 4s (250ms/batch).
-    let target_tps: u32 = if cfg!(debug_assertions) { 64 } else { 3_500 };
+    let target_tps: u32 = if cfg!(debug_assertions) { 64 } else { 3_328 };
     let duration_secs: u64 = if cfg!(debug_assertions) { 4 } else { 3 };
 
     let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
@@ -878,7 +911,7 @@ async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
 fn market_specs_and_orderbook_bounds_support_32_markets_batch_256() {
     let specs = orderbook::market_specs(32).unwrap();
     assert_eq!(specs.len(), 32);
-    let delay = orderbook::recommended_cancel_delay(16, 256, 32, 1);
+    let delay = orderbook::recommended_cancel_delay(16, 256, 32, 1, 16);
     assert!(
         delay >= 4,
         "expected decoupled cancel delay >= 4, got {delay}"
@@ -972,4 +1005,68 @@ async fn weighted_three_markets_with_eight_workers_keeps_bounded_total_orders() 
     );
     assert_eq!(summary.distinct_markets, 3);
     assert!(summary.peak_total_active_per_market < MAX_ACTIVE_ORDERS_PER_MARKET);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_taker_halts_partition_makers_and_bounds_total_active_orders() {
+    let _guard = throughput_lock().lock().await;
+    let batch_size: u16 = 16;
+    let markets: u16 = 1;
+    let rpc_batch_size: u32 = 4;
+    let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
+    state.reject_dxa3_takers.store(true, Ordering::Relaxed);
+    let config = make_orderbook_config(
+        rpc_url,
+        32,
+        2,
+        markets,
+        batch_size,
+        rpc_batch_size,
+        OrderBookWire::Dxa3,
+        100,
+        2,
+        "taker-fail",
+    );
+    let mix_path = config.output.with_file_name("orderbook-mix.json");
+
+    let (result, _) = run_sustained(&config)
+        .await
+        .expect("sustained run should complete cleanly when takers fail");
+    server.abort();
+    let _ = std::fs::remove_file(&mix_path);
+
+    // 200 scheduled txs across 2 partitions; each partition's first 4-tx warmup batch has
+    // 3 SpotBatch makers + 1 rejected SpotBatchTake, so makers halt after 6 accepted txs total!
+    assert_eq!(
+        result.sent, 6,
+        "both partitions must halt after first failing taker"
+    );
+    assert!(result.errors >= 194);
+    assert!(
+        result
+            .submission_errors
+            .iter()
+            .any(|e| e.message.contains("taker failure or ambiguity")),
+        "expected taker-halted summary, got {:?}",
+        result.submission_errors
+    );
+    let summary = verify_recorded_stream(
+        &state,
+        usize::from(batch_size),
+        usize::from(markets),
+        OrderBookWire::Dxa3,
+    );
+    assert_eq!(summary.total_txs, 6);
+    let seeded_depth = orderbook::rolling_active_depth_per_side(usize::from(batch_size), 1);
+    let active_skew_cap = orderbook::active_skew_cycles_cap(rpc_batch_size as usize);
+    // 2 partitions x (seeded_depth*2 + (deep_cap + 2*active_skew_cap)*batch_size)
+    let validated_upper =
+        2 * seeded_depth + 2 * (4 + 2 * active_skew_cap) * usize::from(batch_size);
+    assert!(
+        summary.peak_total_active_per_market <= validated_upper
+            && summary.peak_total_active_per_market < MAX_ACTIVE_ORDERS_PER_MARKET,
+        "peak_total_active={} exceeded validated bound {}",
+        summary.peak_total_active_per_market,
+        validated_upper
+    );
 }

@@ -200,6 +200,9 @@ mod tests {
             submitted: 100,
             accepted: 100,
             failed: 0,
+            pool_full_errors: 0,
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
             confirmed: 95,
             pending: 5,
             outcomes: Default::default(),
@@ -539,5 +542,33 @@ mod tests {
         );
         let _ = std::fs::remove_file(build_replay_pack_path(&dir));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_write_report_includes_sustained_error_breakdown_counters() {
+        let mut config = make_test_config();
+        config.execution_mode = ExecutionMode::Sustained;
+        let mut result = make_test_result();
+        result.failed = 13;
+        result.pool_full_errors = 4;
+        result.ambiguous_errors = 3;
+        result.deadline_aborted = 6;
+
+        let dir = unique_temp_dir("report-error-counters");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+
+        write_report(&config, &result, &path, None, None)
+            .await
+            .unwrap();
+
+        let contents = tokio::fs::read_to_string(&path).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&contents).unwrap();
+        assert_eq!(parsed["results"]["failed"], 13);
+        assert_eq!(parsed["results"]["pool_full_errors"], 4);
+        assert_eq!(parsed["results"]["ambiguous_errors"], 3);
+        assert_eq!(parsed["results"]["deadline_aborted"], 6);
+
+        cleanup_report_artifacts(&path);
     }
 }

@@ -781,4 +781,41 @@ mod tests {
             "ambiguous mid-flight request must not blindly double-submit to backup endpoint"
         );
     }
+
+    #[tokio::test]
+    async fn test_malformed_2xx_response_marks_endpoint_unhealthy_without_failover() {
+        let bad_2xx = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not-json-array"))
+            .mount(&bad_2xx)
+            .await;
+
+        let backup = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"jsonrpc": "2.0", "id": 0, "result": "0x5555"}
+            ])))
+            .mount(&backup)
+            .await;
+
+        let urls = vec![
+            Url::parse(&bad_2xx.uri()).unwrap(),
+            Url::parse(&backup.uri()).unwrap(),
+        ];
+        let dispatcher = RpcDispatcher::with_retry_profile(urls, 10, "off").unwrap();
+        let err = dispatcher
+            .submit_batch(vec![make_test_tx(0)])
+            .await
+            .err()
+            .expect("malformed HTTP 2xx must surface AmbiguousTransport");
+        assert!(matches!(
+            err.downcast_ref::<SubmitError>(),
+            Some(SubmitError::AmbiguousTransport { count: 1, .. })
+        ));
+        assert_eq!(dispatcher.get_endpoint_status()[0].2, 1);
+        assert!(
+            backup.received_requests().await.unwrap().is_empty(),
+            "HTTP 2xx malformed response must not trigger blind failover retransmission"
+        );
+    }
 }

@@ -17,10 +17,11 @@ use tracing::debug;
 #[derive(Debug, Clone)]
 pub enum SubmitError {
     /// Unambiguous endpoint failure before or at batch admission (connect refusal,
-    /// HTTP 429/503/5xx, malformed/non-array protocol error, forced test error).
+    /// HTTP 429/503/5xx, forced test error).
     EndpointFailure(String),
-    /// Transport failure after the request may already have reached the endpoint
-    /// (mid-flight disconnect or response read error).
+    /// Transport or protocol ambiguity after the request may already have reached
+    /// the endpoint (mid-flight disconnect, malformed/non-array HTTP 2xx body, or
+    /// response read error).
     AmbiguousTransport { message: String, count: u32 },
     /// Local measurement deadline reached before sending or while awaiting response/retry.
     DeadlineExceeded { in_flight: bool, count: u32 },
@@ -690,12 +691,17 @@ impl RpcSubmitter {
             .unwrap_or(&raw_bytes);
         if !trimmed.starts_with(b"[") {
             let err_msg = match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
-                Ok(_) => "Expected JSON array response from batch RPC".to_string(),
-                Err(e) => format!("Failed to parse batch response: {}", e),
+                Ok(_) => "Expected JSON array response from HTTP 2xx batch RPC".to_string(),
+                Err(e) => format!("Failed to parse HTTP 2xx batch response: {}", e),
             };
+            // The server returned HTTP 2xx after receiving the POST; do not blindly
+            // fail over and risk double-submitting transactions that may already be admitted.
             return Err(RpcBatchFailure {
-                kind: RpcFailureKind::EndpointFailure,
-                error: anyhow::Error::new(SubmitError::EndpointFailure(err_msg)),
+                kind: RpcFailureKind::AmbiguousTransport,
+                error: anyhow::Error::new(SubmitError::AmbiguousTransport {
+                    message: err_msg,
+                    count: tx_count as u32,
+                }),
                 txs,
             });
         }
@@ -703,11 +709,11 @@ impl RpcSubmitter {
             Ok(items) => items,
             Err(e) => {
                 return Err(RpcBatchFailure {
-                    kind: RpcFailureKind::EndpointFailure,
-                    error: anyhow::Error::new(SubmitError::EndpointFailure(format!(
-                        "Failed to parse batch response: {}",
-                        e
-                    ))),
+                    kind: RpcFailureKind::AmbiguousTransport,
+                    error: anyhow::Error::new(SubmitError::AmbiguousTransport {
+                        message: format!("Failed to parse HTTP 2xx batch response: {}", e),
+                        count: tx_count as u32,
+                    }),
                     txs,
                 });
             }
@@ -759,6 +765,7 @@ impl RpcSubmitter {
 
         let mut submitted = 0u32;
         let mut errors = 0u32;
+        let mut ambiguous_errors = 0u32;
         for (tx, outcome) in txs.into_iter().zip(outcomes) {
             match outcome {
                 Some(Ok(hash)) => {
@@ -774,7 +781,9 @@ impl RpcSubmitter {
                     }
                 }
                 None => {
+                    // Server returned a batch array omitting this request ID: outcome is ambiguous.
                     errors += 1;
+                    ambiguous_errors += 1;
                     failed_senders.insert(tx.sender);
                     error_summaries
                         .push(SubmissionErrorSummary::new("missing JSON-RPC response", 1));
@@ -789,7 +798,7 @@ impl RpcSubmitter {
             accepted_txs,
             pool_full_txs,
             failed_senders: failed_senders.into_iter().collect(),
-            ambiguous_errors: 0,
+            ambiguous_errors,
             deadline_aborted: 0,
             dispatched_at: Some(attempt_start),
             dispatched_wall: Some(attempt_wall),
@@ -1300,8 +1309,9 @@ mod tests {
         );
     }
 
-    /// When the RPC returns a non-array body, `submit_batch` must propagate Err
-    /// so `RpcDispatcher` records endpoint failure and triggers failover.
+    /// When an HTTP 2xx RPC returns a non-array or malformed body, `submit_batch`
+    /// must classify it as `AmbiguousTransport` so `RpcDispatcher` marks the endpoint
+    /// unhealthy WITHOUT blindly retransmitting possibly admitted transactions.
     #[tokio::test]
     async fn test_submit_batch_non_array_response() {
         let mock_server = MockServer::start().await;
@@ -1323,14 +1333,58 @@ mod tests {
             .submit_batch(txs)
             .await
             .err()
-            .expect("submit_batch must propagate non-array protocol error");
+            .expect("submit_batch must surface HTTP 2xx non-array response as ambiguous");
         assert!(
             matches!(
                 err.downcast_ref::<SubmitError>(),
-                Some(SubmitError::EndpointFailure(_))
+                Some(SubmitError::AmbiguousTransport { count: 2, .. })
             ),
-            "expected EndpointFailure, got {err:?}"
+            "expected AmbiguousTransport, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_submit_batch_malformed_2xx_and_missing_response_ids_are_ambiguous() {
+        // 1. Malformed JSON on HTTP 200 -> AmbiguousTransport.
+        let malformed_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[{\"jsonrpc\":\"2.0\""))
+            .mount(&malformed_server)
+            .await;
+        let bad_url = url::Url::parse(&malformed_server.uri()).unwrap();
+        let bad_sub = RpcSubmitter::new(&bad_url, 100).unwrap();
+        let err = bad_sub
+            .submit_batch(vec![make_test_tx(0), make_test_tx(1)])
+            .await
+            .err()
+            .expect("malformed 2xx JSON must error");
+        assert!(matches!(
+            err.downcast_ref::<SubmitError>(),
+            Some(SubmitError::AmbiguousTransport { count: 2, .. })
+        ));
+
+        // 2. Valid array omitting request id=1 -> ambiguous_errors == 1 and sender recorded.
+        let partial_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"jsonrpc": "2.0", "id": 0, "result": "0xaaaa"}
+            ])))
+            .mount(&partial_server)
+            .await;
+        let partial_url = url::Url::parse(&partial_server.uri()).unwrap();
+        let partial_sub = RpcSubmitter::new(&partial_url, 100).unwrap();
+        let mut tx0 = make_test_tx(0);
+        tx0.sender = Address::with_last_byte(0x11);
+        let mut tx1 = make_test_tx(1);
+        tx1.sender = Address::with_last_byte(0x22);
+        let res = partial_sub
+            .submit_batch(vec![tx0, tx1])
+            .await
+            .expect("valid JSON-RPC array with omitted id returns SubmissionResult");
+        assert_eq!(res.submitted, 1);
+        assert_eq!(res.errors, 1);
+        assert_eq!(res.ambiguous_errors, 1);
+        assert_eq!(res.failed_senders, vec![Address::with_last_byte(0x22)]);
     }
 
     #[tokio::test]

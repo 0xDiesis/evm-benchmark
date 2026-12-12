@@ -427,6 +427,8 @@ struct SubmitAccounting {
     attempted: u32,
     accepted: u32,
     failed: u32,
+    pool_full_errors: u32,
+    ambiguous_errors: u32,
     error_summaries: Vec<SubmissionErrorSummary>,
 }
 
@@ -752,6 +754,8 @@ pub async fn run_burst(config: &Config) -> Result<(BurstResult, u128)> {
                                 attempted,
                                 accepted,
                                 failed,
+                                pool_full_errors: result.pool_full_txs.len() as u32,
+                                ambiguous_errors: result.ambiguous_errors,
                                 error_summaries: result.error_summaries,
                             }
                         }
@@ -763,10 +767,24 @@ pub async fn run_burst(config: &Config) -> Result<(BurstResult, u128)> {
                                     wave_idx, batch_idx, e
                                 );
                             }
+                            let ambiguous_errors = match e
+                                .downcast_ref::<crate::submission::rpc::SubmitError>()
+                            {
+                                Some(crate::submission::rpc::SubmitError::AmbiguousTransport {
+                                    ..
+                                })
+                                | Some(crate::submission::rpc::SubmitError::DeadlineExceeded {
+                                    in_flight: true,
+                                    ..
+                                }) => attempted,
+                                _ => 0,
+                            };
                             SubmitAccounting {
                                 attempted,
                                 accepted: 0,
                                 failed: attempted,
+                                pool_full_errors: 0,
+                                ambiguous_errors,
                                 error_summaries: vec![SubmissionErrorSummary::new(
                                     e.to_string(),
                                     attempted,
@@ -788,6 +806,12 @@ pub async fn run_burst(config: &Config) -> Result<(BurstResult, u128)> {
                 .accepted
                 .saturating_add(batch_accounting.accepted);
             accounting.failed = accounting.failed.saturating_add(batch_accounting.failed);
+            accounting.pool_full_errors = accounting
+                .pool_full_errors
+                .saturating_add(batch_accounting.pool_full_errors);
+            accounting.ambiguous_errors = accounting
+                .ambiguous_errors
+                .saturating_add(batch_accounting.ambiguous_errors);
             accounting
                 .error_summaries
                 .extend(batch_accounting.error_summaries);
@@ -868,6 +892,9 @@ pub async fn run_burst(config: &Config) -> Result<(BurstResult, u128)> {
         submitted: accounting.accepted,
         accepted: accounting.accepted,
         failed: accounting.failed,
+        pool_full_errors: accounting.pool_full_errors,
+        ambiguous_errors: accounting.ambiguous_errors,
+        deadline_aborted: 0,
         confirmed,
         pending,
         outcomes: tracker.outcome_counts(),
