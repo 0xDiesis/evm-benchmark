@@ -794,6 +794,10 @@ class OrderBookMetrics(unittest.TestCase):
         trailing_byte = self._v3_log([market_a], [frozen_place], extra=b"\x00")
         # j) Unused market table entry
         unused_mkt = self._v3_log([market_a, market_b], [frozen_place])
+        # j2) Out-of-order market table first-use ([1, 0] instead of canonical [0, 1])
+        place_mkt1 = bytes([0x01, 1, 0x81, 200, 100, 10, 0])
+        place_mkt0 = bytes([0x01, 0, 0x81, 201, 100, 10, 0])
+        out_of_order_mkt = self._v3_log([market_a, market_b], [place_mkt1, place_mkt0])
         # k) Mixed V3 + legacy fill log (P2-3)
         legacy_fill = dict(
             address=observer.SPOT_BOOK,
@@ -822,6 +826,7 @@ class OrderBookMetrics(unittest.TestCase):
             dict(transactionHash="v3badmkt", status="0x1", gasUsed="0x5208", logs=[bad_mkt_idx]),
             dict(transactionHash="v3trailing", status="0x1", gasUsed="0x5208", logs=[trailing_byte]),
             dict(transactionHash="v3unusedmkt", status="0x1", gasUsed="0x5208", logs=[unused_mkt]),
+            dict(transactionHash="v3badmktord", status="0x1", gasUsed="0x5208", logs=[out_of_order_mkt]),
             dict(transactionHash="v3mixfill", status="0x1", gasUsed="0x5208", logs=[take_log, legacy_fill]),
             dict(transactionHash="v3mixl3", status="0x1", gasUsed="0x5208", logs=[frozen_log, legacy_l3]),
             dict(transactionHash="v3mixleg", status="0x1", gasUsed="0x5208", logs=[frozen_log, self.outcome(0, True)]),
@@ -840,7 +845,7 @@ class OrderBookMetrics(unittest.TestCase):
 
         for bad_hash in (
             "v3nonexhaust", "v3badtopics", "v3dirtyprin", "v3reshead", "v3badscalar",
-            "v3badctx", "v3badreason", "v3badmkt", "v3trailing", "v3unusedmkt",
+            "v3badctx", "v3badreason", "v3badmkt", "v3trailing", "v3unusedmkt", "v3badmktord",
             "v3mixfill", "v3mixl3", "v3mixleg", "v3dup",
         ):
             self.assertIsNone(parsed[bad_hash]["action_outcomes"], f"{bad_hash} must be rejected")

@@ -237,7 +237,7 @@ def decode_compact_batch_log_v3(topics, data):
     order_ids = set()
     fills = {}
     all_makers = []
-    used_markets = set()
+    next_market_idx = 0
 
     try:
         for idx in range(action_count):
@@ -249,7 +249,10 @@ def decode_compact_batch_log_v3(topics, data):
             action_tag = head & 0x07
             if action_tag not in (1, 2, 3, 4) or market_idx >= market_count:
                 return None
-            used_markets.add(market_idx)
+            if market_idx > next_market_idx:
+                return None
+            if market_idx == next_market_idx:
+                next_market_idx += 1
 
             if head & 0x08:
                 if head & ~0x1F:
@@ -302,7 +305,7 @@ def decode_compact_batch_log_v3(topics, data):
     except ValueError:
         return None
 
-    if pos != len(raw) or len(used_markets) != market_count:
+    if pos != len(raw) or next_market_idx != market_count:
         return None
     return outcomes, order_ids, fills, all_makers
 
