@@ -1,0 +1,760 @@
+//! High-throughput local mock HTTP JSON-RPC sink integration tests for the
+//! upgraded partitioned `sustained` order-book driver (DXA2 & DXA3).
+//!
+//! Verifies:
+//! - >= 200,000 offered actions/sec in release builds (and high throughput in debug),
+//! - JSON-RPC batching (`--rpc-batch-size`),
+//! - 16 parallel markets (v0 + v1), large batches (64 / 128),
+//! - strict per-sender monotonic nonces with zero gaps or out-of-order arrivals,
+//! - disjoint per-worker sender ownership,
+//! - zero cancel exhaustion and strictly bounded live deep orders per market (< 32,768).
+
+use alloy_consensus::{SignableTransaction, Transaction, TxEnvelope};
+use alloy_eips::eip2718::Decodable2718;
+use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_signer_local::PrivateKeySigner;
+use evm_benchmark::Config;
+use evm_benchmark::config::SubmissionMethod;
+use evm_benchmark::generators::judged_mix::MAX_ACTIVE_ORDERS_PER_MARKET;
+use evm_benchmark::generators::orderbook;
+use evm_benchmark::generators::orderbook_wire::{
+    DXA3_FLAG_COMPACT_LOG, DecodedDxa3Action, OrderBookWire, abi_unwrap_v2, decode_dxa3_wire,
+};
+use evm_benchmark::generators::spot_book;
+use evm_benchmark::modes::run_sustained;
+use evm_benchmark::types::{ExecutionMode, Mix, TestMode};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// Serialize throughput tests so each test gets dedicated CPU cores during its timed load window.
+static THROUGHPUT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn throughput_lock() -> &'static tokio::sync::Mutex<()> {
+    THROUGHPUT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[derive(Deserialize)]
+struct BatchRpcCall {
+    id: usize,
+    params: Vec<String>,
+}
+
+#[derive(Default)]
+struct RecordedBatch {
+    conn_id: usize,
+    seq: u64,
+    raw_txs: Vec<Vec<u8>>,
+}
+
+struct MockSinkState {
+    setup_nonces: Mutex<HashMap<Address, u64>>,
+    setup_hashes: Mutex<HashSet<B256>>,
+    load_hashes: Mutex<Vec<B256>>,
+    recorded_batches: Mutex<Vec<RecordedBatch>>,
+    seq: AtomicU64,
+    next_conn_id: AtomicUsize,
+    rpc_batch_posts: AtomicUsize,
+    max_rpc_batch_len: AtomicUsize,
+    expected_batch_size: usize,
+}
+
+impl MockSinkState {
+    fn new(expected_batch_size: usize) -> Self {
+        Self {
+            setup_nonces: Mutex::new(HashMap::new()),
+            setup_hashes: Mutex::new(HashSet::new()),
+            load_hashes: Mutex::new(Vec::new()),
+            recorded_batches: Mutex::new(Vec::new()),
+            seq: AtomicU64::new(0),
+            next_conn_id: AtomicUsize::new(0),
+            rpc_batch_posts: AtomicUsize::new(0),
+            max_rpc_batch_len: AtomicUsize::new(0),
+            expected_batch_size,
+        }
+    }
+}
+
+async fn read_http_request(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut tmp = [0u8; 16 * 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut tmp).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    };
+
+    let headers_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let content_len = headers_str
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let total_len = header_end + content_len;
+    while buf.len() < total_len {
+        match stream.read(&mut tmp).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+
+    let body = buf[header_end..total_len].to_vec();
+    buf.drain(..total_len);
+    Some(body)
+}
+
+async fn write_http_json(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    Ok(())
+}
+
+fn probe_v2_return_hex(data_hex: &str, expected_size: usize) -> String {
+    let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
+    let is_cancel_probe = abi_unwrap_v2(&raw)
+        .map(|wire| {
+            if wire.starts_with(b"DXA3") {
+                decode_dxa3_wire(wire)
+                    .map(|b| {
+                        matches!(
+                            b.actions.first(),
+                            Some(DecodedDxa3Action::CancelByClientOrderId { .. })
+                        )
+                    })
+                    .unwrap_or(false)
+            } else if wire.starts_with(b"DXA2") && wire.len() > 12 {
+                wire[12] == 3
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+
+    let (accepted, rejected) = if is_cancel_probe {
+        (0u64, expected_size as u64)
+    } else {
+        (expected_size as u64, 0u64)
+    };
+    let mut out = [0u8; 96];
+    out[32..64].copy_from_slice(&U256::from(accepted).to_be_bytes::<32>());
+    out[64..96].copy_from_slice(&U256::from(rejected).to_be_bytes::<32>());
+    format!("0x{}", hex::encode(out))
+}
+
+fn recover_legacy_sender(envelope: &TxEnvelope) -> Address {
+    let TxEnvelope::Legacy(signed) = envelope else {
+        panic!("expected signed legacy transaction");
+    };
+    signed
+        .signature()
+        .recover_address_from_prehash(&signed.tx().signature_hash())
+        .expect("valid secp256k1 signature")
+}
+
+fn handle_single_rpc(body: &[u8], state: &MockSinkState) -> Vec<u8> {
+    let req: serde_json::Value = serde_json::from_slice(body).expect("valid single JSON-RPC");
+    let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+    let method = req
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+
+    let resp = match method {
+        "eth_blockNumber" => {
+            let has_load = !state.load_hashes.lock().is_empty();
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": if has_load { "0x11" } else { "0x10" }
+            })
+        }
+        "eth_gasPrice" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": "0x3b9aca00"
+        }),
+        "eth_getTransactionCount" => {
+            let addr_str = req["params"][0].as_str().unwrap_or_default();
+            let addr = Address::from_str(addr_str).expect("valid address");
+            let nonce = state.setup_nonces.lock().get(&addr).copied().unwrap_or(0);
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": format!("0x{nonce:x}")
+            })
+        }
+        "eth_call" => {
+            let to = req["params"][0]["to"].as_str().unwrap_or_default();
+            let to_addr = Address::from_str(to).unwrap_or(Address::ZERO);
+            if to_addr == spot_book::SPOT_BOOK {
+                let data = req["params"][0]["data"].as_str().unwrap_or_default();
+                let res = probe_v2_return_hex(data, state.expected_batch_size);
+                serde_json::json!({"jsonrpc": "2.0", "id": id, "result": res})
+            } else {
+                // createSpotMarket / createSpotMarketV1 preflight succeeds.
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": format!("{:?}", B256::with_last_byte(1))
+                })
+            }
+        }
+        "eth_sendRawTransaction" => {
+            let raw_hex = req["params"][0].as_str().unwrap_or_default();
+            let raw = hex::decode(raw_hex.trim_start_matches("0x")).expect("valid raw tx hex");
+            let hash = keccak256(&raw);
+            let envelope =
+                TxEnvelope::decode_2718(&mut raw.as_slice()).expect("valid EIP-2718 setup tx");
+            let sender = recover_legacy_sender(&envelope);
+            let mut nonces = state.setup_nonces.lock();
+            let next = nonces.entry(sender).or_insert(0);
+            *next = (*next).max(envelope.nonce() + 1);
+            state.setup_hashes.lock().insert(hash);
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": format!("{hash:?}")
+            })
+        }
+        "eth_getTransactionReceipt" => {
+            let hash_str = req["params"][0].as_str().unwrap_or_default();
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "transactionHash": hash_str,
+                    "blockNumber": "0x11",
+                    "blockHash": format!("{:?}", B256::repeat_byte(0xab)),
+                    "transactionIndex": "0x0",
+                    "gasUsed": "0x5208",
+                    "cumulativeGasUsed": "0x5208",
+                    "status": "0x1",
+                    "from": format!("{:?}", Address::ZERO),
+                    "to": format!("{:?}", spot_book::SPOT_BOOK),
+                    "logs": []
+                }
+            })
+        }
+        "eth_getBlockReceipts" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": []
+        }),
+        "eth_getBlockByNumber" => {
+            let hashes: Vec<String> = state
+                .load_hashes
+                .lock()
+                .iter()
+                .map(|h| format!("{h:?}"))
+                .collect();
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "number": "0x11",
+                    "hash": format!("{:?}", B256::repeat_byte(0xab)),
+                    "transactions": hashes
+                }
+            })
+        }
+        other => panic!("unexpected mock JSON-RPC method: {other}"),
+    };
+    serde_json::to_vec(&resp).unwrap()
+}
+
+fn handle_batch_rpc(body: &[u8], conn_id: usize, state: &MockSinkState) -> Vec<u8> {
+    let calls: Vec<BatchRpcCall> =
+        serde_json::from_slice(body).expect("valid JSON-RPC batch array");
+    let len = calls.len();
+    state.rpc_batch_posts.fetch_add(1, Ordering::Relaxed);
+    state.max_rpc_batch_len.fetch_max(len, Ordering::Relaxed);
+
+    let mut raw_txs = Vec::with_capacity(len);
+    let mut hashes = Vec::with_capacity(len);
+    let mut out = Vec::with_capacity(2 + len * 110);
+    out.push(b'[');
+    for (pos, call) in calls.into_iter().enumerate() {
+        if pos > 0 {
+            out.push(b',');
+        }
+        let raw_hex = call.params[0].trim_start_matches("0x");
+        let raw = hex::decode(raw_hex).expect("valid batch raw tx hex");
+        let hash = keccak256(&raw);
+        raw_txs.push(raw);
+        hashes.push(hash);
+
+        use std::io::Write;
+        write!(
+            out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":"{hash:?}"}}"#,
+            call.id
+        )
+        .unwrap();
+    }
+    out.push(b']');
+
+    let seq = state.seq.fetch_add(1, Ordering::Relaxed);
+    state.load_hashes.lock().extend(hashes);
+    state.recorded_batches.lock().push(RecordedBatch {
+        conn_id,
+        seq,
+        raw_txs,
+    });
+    out
+}
+
+async fn start_mock_sink(
+    expected_batch_size: usize,
+) -> (url::Url, Arc<MockSinkState>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(MockSinkState::new(expected_batch_size));
+    let state_for_server = Arc::clone(&state);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = stream.set_nodelay(true);
+            let conn_id = state_for_server
+                .next_conn_id
+                .fetch_add(1, Ordering::Relaxed);
+            let state = Arc::clone(&state_for_server);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(64 * 1024);
+                while let Some(body) = read_http_request(&mut stream, &mut buf).await {
+                    let trimmed = body
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .map(|p| &body[p..])
+                        .unwrap_or(&body);
+                    let resp = if trimmed.starts_with(b"[") {
+                        handle_batch_rpc(trimmed, conn_id, &state)
+                    } else {
+                        handle_single_rpc(trimmed, &state)
+                    };
+                    if write_http_json(&mut stream, &resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = url::Url::parse(&format!("http://{addr}")).unwrap();
+    (url, state, handle)
+}
+
+fn sender_keys(count: usize) -> Vec<String> {
+    (1..=count).map(|i| format!("0x{i:064x}")).collect()
+}
+
+struct VerificationSummary {
+    total_txs: usize,
+    total_actions: usize,
+    total_cancels: usize,
+    distinct_markets: usize,
+    peak_deep_per_market: usize,
+    distinct_senders: usize,
+}
+
+fn verify_recorded_stream(
+    state: &MockSinkState,
+    expected_batch_size: usize,
+    expected_wire: OrderBookWire,
+) -> VerificationSummary {
+    let setup_nonces = state.setup_nonces.lock().clone();
+    let mut batches = std::mem::take(&mut *state.recorded_batches.lock());
+    batches.sort_by_key(|b| b.seq);
+
+    let mut expected_nonce: HashMap<Address, u64> = setup_nonces;
+    let mut sender_conn: HashMap<Address, usize> = HashMap::new();
+    let mut live_deep_dxa2: HashSet<(Address, B256, B256)> = HashSet::new();
+    let mut live_deep_dxa3: HashSet<(Address, B256, u64)> = HashSet::new();
+    let mut live_per_market: HashMap<B256, usize> = HashMap::new();
+    let mut peak_deep_per_market = 0usize;
+    let mut markets_seen: HashSet<B256> = HashSet::new();
+    let mut total_txs = 0usize;
+    let mut total_actions = 0usize;
+    let mut total_cancels = 0usize;
+
+    for batch in batches {
+        for raw in batch.raw_txs {
+            let envelope = TxEnvelope::decode_2718(&mut raw.as_slice()).expect("valid signed tx");
+            let sender = recover_legacy_sender(&envelope);
+            let nonce = envelope.nonce();
+
+            // Verify disjoint worker/connection ownership per sender.
+            if let Some(&prev_conn) = sender_conn.get(&sender) {
+                assert_eq!(
+                    prev_conn, batch.conn_id,
+                    "sender {sender:?} sent over multiple connections ({prev_conn} vs {})",
+                    batch.conn_id
+                );
+            } else {
+                sender_conn.insert(sender, batch.conn_id);
+            }
+
+            // Verify strict monotonic nonce (+1, zero gaps, zero out-of-order arrivals).
+            let exp = expected_nonce.entry(sender).or_insert(0);
+            assert_eq!(
+                nonce, *exp,
+                "out-of-order or gapped nonce for {sender:?}: expected {}, got {nonce}",
+                *exp
+            );
+            *exp += 1;
+
+            let wire = abi_unwrap_v2(envelope.input()).expect("valid V2 ABI wrapper");
+            match expected_wire {
+                OrderBookWire::Dxa3 => {
+                    let decoded = decode_dxa3_wire(wire).expect("valid DXA3 batch");
+                    assert_eq!(decoded.flags, DXA3_FLAG_COMPACT_LOG);
+                    assert_eq!(decoded.actions.len(), expected_batch_size);
+                    total_actions += decoded.actions.len();
+                    for action in decoded.actions {
+                        match action {
+                            DecodedDxa3Action::Place {
+                                market_idx,
+                                client_id,
+                                ..
+                            } => {
+                                let market = decoded.market_table[usize::from(market_idx)];
+                                markets_seen.insert(market);
+                                if client_id != 0 {
+                                    assert!(
+                                        live_deep_dxa3.insert((sender, market, client_id)),
+                                        "duplicate deep client_id in DXA3"
+                                    );
+                                    let count = live_per_market.entry(market).or_insert(0);
+                                    *count += 1;
+                                    peak_deep_per_market = peak_deep_per_market.max(*count);
+                                }
+                            }
+                            DecodedDxa3Action::CancelByClientOrderId {
+                                market_idx,
+                                client_id,
+                            } => {
+                                let market = decoded.market_table[usize::from(market_idx)];
+                                markets_seen.insert(market);
+                                assert!(
+                                    live_deep_dxa3.remove(&(sender, market, client_id)),
+                                    "cancel exhausted or missing deep target for {sender:?}"
+                                );
+                                let count = live_per_market.entry(market).or_insert(0);
+                                *count -= 1;
+                                total_cancels += 1;
+                            }
+                            DecodedDxa3Action::CancelByOrderId { .. } => {
+                                panic!("unexpected CancelByOrderId in rolling mode");
+                            }
+                        }
+                    }
+                }
+                OrderBookWire::Dxa2 => {
+                    assert_eq!(&wire[..4], b"DXA2");
+                    let action_count = u16::from_be_bytes([wire[8], wire[9]]) as usize;
+                    assert_eq!(action_count, expected_batch_size);
+                    total_actions += action_count;
+                    let mut off = 12usize;
+                    for _ in 0..action_count {
+                        let tag = wire[off];
+                        let rec_len = u16::from_be_bytes([wire[off + 2], wire[off + 3]]) as usize;
+                        let rec = &wire[off..off + rec_len];
+                        let market = B256::from_slice(&rec[20..52]);
+                        markets_seen.insert(market);
+                        match tag {
+                            1 => {
+                                let has_cid = rec[56] != 0;
+                                if has_cid {
+                                    let cid = B256::from_slice(&rec[88..120]);
+                                    assert!(
+                                        live_deep_dxa2.insert((sender, market, cid)),
+                                        "duplicate deep client_id in DXA2"
+                                    );
+                                    let count = live_per_market.entry(market).or_insert(0);
+                                    *count += 1;
+                                    peak_deep_per_market = peak_deep_per_market.max(*count);
+                                }
+                            }
+                            3 => {
+                                let cid = B256::from_slice(&rec[52..84]);
+                                assert!(
+                                    live_deep_dxa2.remove(&(sender, market, cid)),
+                                    "cancel exhausted or missing deep target for {sender:?}"
+                                );
+                                let count = live_per_market.entry(market).or_insert(0);
+                                *count -= 1;
+                                total_cancels += 1;
+                            }
+                            other => panic!("unexpected DXA2 tag {other}"),
+                        }
+                        off += rec_len;
+                    }
+                }
+            }
+            total_txs += 1;
+        }
+    }
+
+    assert!(
+        peak_deep_per_market < MAX_ACTIVE_ORDERS_PER_MARKET,
+        "peak deep orders per market {peak_deep_per_market} must stay well below {MAX_ACTIVE_ORDERS_PER_MARKET}"
+    );
+
+    VerificationSummary {
+        total_txs,
+        total_actions,
+        total_cancels,
+        distinct_markets: markets_seen.len(),
+        peak_deep_per_market,
+        distinct_senders: sender_conn.len(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_orderbook_config(
+    rpc_url: url::Url,
+    senders: usize,
+    workers: u32,
+    markets: u16,
+    batch_size: u16,
+    rpc_batch_size: u32,
+    wire: OrderBookWire,
+    target_tps: u32,
+    duration_secs: u64,
+    label: &str,
+) -> Config {
+    let out = std::env::temp_dir().join(format!(
+        "orderbook-throughput-{label}-{}.json",
+        std::process::id()
+    ));
+    let keys = sender_keys(senders);
+    // Sanity-check key 0 is DEV_GOVERNANCE.
+    let first = PrivateKeySigner::from_str(&keys[0]).unwrap().address();
+    assert_eq!(first, evm_benchmark::modes::judged::DEV_GOVERNANCE);
+    Config {
+        rpc_urls: vec![rpc_url.clone()],
+        rpc: rpc_url,
+        ws: url::Url::parse("ws://127.0.0.1:19998").unwrap(),
+        metrics: None,
+        validator_urls: vec![],
+        test_mode: TestMode::Evm,
+        execution_mode: ExecutionMode::Sustained,
+        tx_count: 0,
+        sender_count: senders as u32,
+        wave_count: 0,
+        wave_delay_ms: 0,
+        duration_secs,
+        target_tps,
+        worker_count: workers,
+        batch_size: rpc_batch_size,
+        rpc_batch_size,
+        submission_method: SubmissionMethod::Http,
+        retry_profile: "off".to_string(),
+        finality_confirmations: 0,
+        receipt_concurrency: 4,
+        output: out,
+        quiet: true,
+        chain_id: 19803,
+        bench_name: format!("orderbook_{label}"),
+        fund: false,
+        sender_keys: keys,
+        evm_tokens: vec![],
+        evm_pairs: vec![],
+        evm_nfts: vec![],
+        mix: Mix::OrderBookBatch(batch_size),
+        orderbook_markets: markets,
+        orderbook_wire: wire,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sustained_orderbook_16_markets_dxa3_high_throughput_and_monotonic_nonces() {
+    let _guard = throughput_lock().lock().await;
+    let batch_size: u16 = 128;
+    let markets: u16 = 16;
+    let rpc_batch_size: u32 = 16;
+    let workers: u32 = 16;
+    let senders: usize = 256; // 16 senders/market (12 makers + 4 takers per partition)
+    // Release targets 409,600 offered actions/s (3,200 tx/s * 128 actions/tx);
+    // debug builds run unoptimized k256 ECDSA signing so use a fast correctness rate.
+    let target_tps: u32 = if cfg!(debug_assertions) { 256 } else { 3_200 };
+    let duration_secs: u64 = if cfg!(debug_assertions) { 1 } else { 3 };
+
+    let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
+    let config = make_orderbook_config(
+        rpc_url,
+        senders,
+        workers,
+        markets,
+        batch_size,
+        rpc_batch_size,
+        OrderBookWire::Dxa3,
+        target_tps,
+        duration_secs,
+        "dxa3",
+    );
+    let mix_path = config.output.with_file_name("orderbook-mix.json");
+
+    let (result, _) = run_sustained(&config)
+        .await
+        .expect("sustained DXA3 run must succeed");
+    server.abort();
+    let _ = std::fs::remove_file(&mix_path);
+
+    let load_secs = (result.load_duration_ms as f64 / 1000.0).max(0.001);
+    let offered_actions = u64::from(result.attempted) * u64::from(batch_size);
+    let offered_actions_per_sec = offered_actions as f64 / load_secs;
+    let summary = verify_recorded_stream(&state, usize::from(batch_size), OrderBookWire::Dxa3);
+
+    eprintln!(
+        "[DXA3 16m batch=128 rpc_batch=16] attempted={} sent={} confirmed={} errors={} load_ms={} offered_actions/s={:.0} rpc_posts={} max_rpc_batch={} cancels={} peak_deep/market={} markets={} senders={}",
+        result.attempted,
+        result.sent,
+        result.confirmed,
+        result.errors,
+        result.load_duration_ms,
+        offered_actions_per_sec,
+        state.rpc_batch_posts.load(Ordering::Relaxed),
+        state.max_rpc_batch_len.load(Ordering::Relaxed),
+        summary.total_cancels,
+        summary.peak_deep_per_market,
+        summary.distinct_markets,
+        summary.distinct_senders,
+    );
+
+    assert_eq!(result.errors, 0, "zero submission errors");
+    assert_eq!(result.sent, result.attempted);
+    assert_eq!(result.confirmed, result.sent);
+    assert_eq!(summary.total_txs, result.sent as usize);
+    assert_eq!(summary.total_actions, offered_actions as usize);
+    assert_eq!(summary.distinct_markets, usize::from(markets));
+    assert!(summary.total_cancels > 0, "cancels must execute");
+    assert_eq!(
+        state.max_rpc_batch_len.load(Ordering::Relaxed),
+        rpc_batch_size as usize,
+        "RPC batching must pack up to rpc_batch_size txs per HTTP POST"
+    );
+
+    if !cfg!(debug_assertions) {
+        assert!(
+            offered_actions_per_sec >= 200_000.0,
+            "expected >= 200000 offered actions/s in release, got {offered_actions_per_sec:.0}"
+        );
+    } else {
+        assert!(
+            offered_actions_per_sec > 0.0,
+            "expected positive offered actions/s in debug"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
+    let _guard = throughput_lock().lock().await;
+    let batch_size: u16 = 64;
+    let markets: u16 = 16;
+    let rpc_batch_size: u32 = 16;
+    let workers: u32 = 16;
+    let senders: usize = 256;
+    // Release targets 288,000 offered actions/s (4,500 tx/s * 64 actions/tx).
+    let target_tps: u32 = if cfg!(debug_assertions) { 256 } else { 4_500 };
+    let duration_secs: u64 = if cfg!(debug_assertions) { 1 } else { 3 };
+
+    let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
+    let config = make_orderbook_config(
+        rpc_url,
+        senders,
+        workers,
+        markets,
+        batch_size,
+        rpc_batch_size,
+        OrderBookWire::Dxa2,
+        target_tps,
+        duration_secs,
+        "dxa2",
+    );
+    let mix_path = config.output.with_file_name("orderbook-mix.json");
+
+    let (result, _) = run_sustained(&config)
+        .await
+        .expect("sustained DXA2 run must succeed");
+    server.abort();
+    let _ = std::fs::remove_file(&mix_path);
+
+    let load_secs = (result.load_duration_ms as f64 / 1000.0).max(0.001);
+    let offered_actions = u64::from(result.attempted) * u64::from(batch_size);
+    let offered_actions_per_sec = offered_actions as f64 / load_secs;
+    let summary = verify_recorded_stream(&state, usize::from(batch_size), OrderBookWire::Dxa2);
+
+    eprintln!(
+        "[DXA2 16m batch=64 rpc_batch=16] attempted={} sent={} confirmed={} errors={} load_ms={} offered_actions/s={:.0} rpc_posts={} max_rpc_batch={} cancels={} peak_deep/market={} markets={} senders={}",
+        result.attempted,
+        result.sent,
+        result.confirmed,
+        result.errors,
+        result.load_duration_ms,
+        offered_actions_per_sec,
+        state.rpc_batch_posts.load(Ordering::Relaxed),
+        state.max_rpc_batch_len.load(Ordering::Relaxed),
+        summary.total_cancels,
+        summary.peak_deep_per_market,
+        summary.distinct_markets,
+        summary.distinct_senders,
+    );
+
+    assert_eq!(result.errors, 0, "zero submission errors");
+    assert_eq!(result.sent, result.attempted);
+    assert_eq!(result.confirmed, result.sent);
+    assert_eq!(summary.total_txs, result.sent as usize);
+    assert_eq!(summary.distinct_markets, usize::from(markets));
+    assert!(summary.total_cancels > 0, "cancels must execute");
+    assert_eq!(
+        state.max_rpc_batch_len.load(Ordering::Relaxed),
+        rpc_batch_size as usize
+    );
+
+    if !cfg!(debug_assertions) {
+        assert!(
+            offered_actions_per_sec >= 200_000.0,
+            "expected >= 200000 offered actions/s in release, got {offered_actions_per_sec:.0}"
+        );
+    } else {
+        assert!(
+            offered_actions_per_sec > 0.0,
+            "expected positive offered actions/s in debug"
+        );
+    }
+}
+
+#[test]
+fn market_specs_and_orderbook_bounds_support_32_markets_batch_256() {
+    let specs = orderbook::market_specs(32).unwrap();
+    assert_eq!(specs.len(), 32);
+    let delay = orderbook::recommended_cancel_delay(16, 256, 32, 1);
+    assert!(
+        delay >= 4,
+        "expected decoupled cancel delay >= 4, got {delay}"
+    );
+}

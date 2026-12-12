@@ -115,7 +115,10 @@ impl RpcDispatcher {
     }
 
     /// Submit batch with round-robin across healthy endpoints and automatic failover
-    pub async fn submit_batch(&self, txs: Vec<SignedTxWithMetadata>) -> Result<SubmissionResult> {
+    pub async fn submit_batch(
+        &self,
+        mut txs: Vec<SignedTxWithMetadata>,
+    ) -> Result<SubmissionResult> {
         // Get initial state without holding lock
         let (current_idx, endpoints_len) = {
             let endpoints = self.endpoints.lock().unwrap();
@@ -154,8 +157,8 @@ impl RpcDispatcher {
                 }
             }
 
-            // Attempt submission (no lock held during await)
-            match self.submitters[idx].submit_batch(txs.clone()).await {
+            // Attempt submission without cloning payloads on the happy path
+            match self.submitters[idx].submit_batch_or_return(txs).await {
                 Ok(result) => {
                     // Record success and advance index for next call
                     {
@@ -172,7 +175,8 @@ impl RpcDispatcher {
                     }
                     return Ok(result);
                 }
-                Err(e) => {
+                Err((e, returned_txs)) => {
+                    txs = returned_txs;
                     // Record failure and try next endpoint
                     {
                         let mut endpoints = self.endpoints.lock().unwrap();

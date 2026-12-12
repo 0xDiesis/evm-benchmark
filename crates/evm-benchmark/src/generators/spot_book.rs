@@ -55,6 +55,18 @@ pub fn market_id(base: Address, quote: Address) -> B256 {
     keccak256(buf)
 }
 
+/// Domain-separated spot market id for pricing version 1:
+/// `keccak256("diesis.exchange.priced-market.v1" ++ base ++ quote ++ 0x00 ++ 0x01 ++ denominator_be64)`.
+pub fn priced_market_id(base: Address, quote: Address, denominator: u64) -> B256 {
+    let mut bytes = Vec::with_capacity(32 + 20 + 20 + 2 + 8);
+    bytes.extend_from_slice(b"diesis.exchange.priced-market.v1");
+    bytes.extend_from_slice(base.as_slice());
+    bytes.extend_from_slice(quote.as_slice());
+    bytes.extend_from_slice(&[0u8, 1u8]);
+    bytes.extend_from_slice(&denominator.to_be_bytes());
+    keccak256(bytes)
+}
+
 /// `submitLimitOrder(bytes32 marketId, uint8 side, uint256 priceTicks, uint256 amountLots, uint8 flags)`.
 pub fn limit_order(market: B256, side: Side, price_ticks: u64, lots: u64) -> Bytes {
     call(
@@ -83,6 +95,27 @@ pub fn create_spot_market(base: Address, quote: Address, tick: u64, lot: u64) ->
             word(quote),
             U256::from(tick),
             U256::from(lot),
+            U256::ZERO,
+        ],
+    )
+}
+
+/// `createSpotMarketV1(address base, address quote, uint64 tickSize, uint64 lotSize, uint64 denominator, uint256 bond)`.
+pub fn create_spot_market_v1(
+    base: Address,
+    quote: Address,
+    tick: u64,
+    lot: u64,
+    denominator: u64,
+) -> Bytes {
+    call(
+        "createSpotMarketV1(address,address,uint64,uint64,uint64,uint256)",
+        &[
+            word(base),
+            word(quote),
+            U256::from(tick),
+            U256::from(lot),
+            U256::from(denominator),
             U256::ZERO,
         ],
     )
@@ -285,5 +318,23 @@ mod tests {
         assert_eq!(order_placed_id(SPOT_BOOK, &topics), Some(id));
         assert_eq!(order_placed_id(MARKETS, &topics), None);
         assert_eq!(order_placed_id(SPOT_BOOK, &topics[..3]), None);
+    }
+
+    #[test]
+    fn priced_market_v1_id_and_calldata_match_node_layout() {
+        let id1 = priced_market_id(WDS, TEST_USD, 1);
+        let id2 = priced_market_id(WDS, TEST_USD, 2);
+        assert_ne!(id1, market_id(WDS, TEST_USD));
+        assert_ne!(id1, id2);
+        let cd = create_spot_market_v1(WDS, TEST_USD, 1, 10, 10);
+        assert_eq!(cd.len(), 4 + 6 * 32);
+        assert_eq!(
+            &cd[..4],
+            &selector("createSpotMarketV1(address,address,uint64,uint64,uint64,uint256)")
+        );
+        assert_eq!(U256::from_be_slice(&cd[4 + 64..4 + 96]), U256::from(1));
+        assert_eq!(U256::from_be_slice(&cd[4 + 96..4 + 128]), U256::from(10));
+        assert_eq!(U256::from_be_slice(&cd[4 + 128..4 + 160]), U256::from(10));
+        assert_eq!(U256::from_be_slice(&cd[4 + 160..4 + 192]), U256::ZERO);
     }
 }

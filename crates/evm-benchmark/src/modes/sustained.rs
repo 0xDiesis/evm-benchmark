@@ -63,9 +63,9 @@ fn presign_tx_count(target_tps: usize, duration_secs: u64, headroom: f64) -> usi
     ((base * headroom).ceil() as usize).max(1000)
 }
 
-/// Accepted transactions with their submission wall-clock time, written when
-/// `BENCH_SUBMIT_LOG` names a file, so an external observer can join each hash
-/// to the block that included it and the time that block finalized.
+/// Accepted transactions with their submission wall-clock time, used by
+/// shared-schedule unit tests; production workers buffer locally and merge on exit.
+#[allow(dead_code)]
 type SubmitLog = Arc<std::sync::Mutex<Vec<(B256, u64, TransactionType)>>>;
 
 fn unix_micros(time: SystemTime) -> u64 {
@@ -180,6 +180,7 @@ async fn run_block_tracker_task(
 /// per-connection rate limit. Separate submitters act as separate clients.
 /// Their first endpoints are staggered so the endpoints share the load.
 fn worker_submitters(config: &Config, workers: usize) -> Result<Vec<Arc<Submitter>>> {
+    let effective_batch = config.batch_size.max(config.rpc_batch_size).max(1);
     (0..workers)
         .map(|worker| {
             let mut urls = config.rpc_urls.clone();
@@ -188,7 +189,7 @@ fn worker_submitters(config: &Config, workers: usize) -> Result<Vec<Arc<Submitte
             Submitter::with_retry_profile(
                 urls,
                 &config.ws,
-                config.batch_size,
+                effective_batch,
                 config.submission_method,
                 &config.retry_profile,
             )
@@ -251,26 +252,32 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         "invalid sustained transaction count"
     );
     let submit_log_path = std::env::var_os("BENCH_SUBMIT_LOG").map(std::path::PathBuf::from);
-    let submit_log: Option<SubmitLog> = submit_log_path
-        .as_ref()
-        .map(|_| Arc::new(std::sync::Mutex::new(Vec::new())));
+    let record_submit_log = submit_log_path.is_some();
 
     if !config.quiet {
         println!(
-            "Preparing {} txs across {} senders for {}s @ {} TPS (gas: {} gwei)...",
+            "Preparing {} txs across {} senders for {}s @ {} TPS (gas: {} gwei, rpc_batch: {})...",
             total_txs,
             num_keys,
             config.duration_secs,
             target_tps,
-            gas_price / 1_000_000_000
+            gas_price / 1_000_000_000,
+            config.rpc_batch_size
         );
     }
 
-    // The judged mix sets up its own state and signs one plan in order; the
-    // other workloads sign per sender and interleave.
-    let pre_signed = if config.mix != Mix::Default {
-        let (pool, record) =
-            super::judged::prepare(config, &client, &sender_keys, gas_price, total_txs).await?;
+    // Partition senders disjointly across workers so every worker drains its
+    // own uncontended queue and maintains strict monotonic per-sender nonces.
+    let worker_pools = if config.mix != Mix::Default {
+        let (pools, record) = super::judged::prepare_partitioned(
+            config,
+            &client,
+            &sender_keys,
+            gas_price,
+            total_txs,
+            worker_count,
+        )
+        .await?;
         let filename = if config.mix == Mix::Judged {
             "judged-mix.json"
         } else {
@@ -279,7 +286,7 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         let path = config.output.with_file_name(filename);
         std::fs::write(&path, serde_json::to_vec_pretty(&record)?)
             .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", path.display(), e))?;
-        pool
+        pools
     } else {
         let recipient = Address::with_last_byte(0x42);
         let mut sender_batches = Vec::new();
@@ -342,20 +349,21 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
             sender_batches.push(signed);
         }
 
-        SignedPool::ready(interleave_sender_batches(sender_batches))
+        let interleaved = interleave_sender_batches(sender_batches);
+        super::judged::partition_presigned_by_sender(interleaved, worker_count)
     };
 
     if !config.quiet {
-        println!("Signed transactions ready. Starting benchmark...");
+        println!(
+            "Signed transactions ready across {} worker partition(s). Starting benchmark...",
+            worker_pools.len()
+        );
     }
-
-    let pre_signed = Arc::new(Mutex::new(pre_signed));
 
     let timeline = Arc::new(Mutex::new(Vec::<WindowEntry>::new()));
     let attempted_count = Arc::new(AtomicU32::new(0));
     let sent_count = Arc::new(AtomicU32::new(0));
     let error_count = Arc::new(AtomicU32::new(0));
-    let submission_errors = Arc::new(Mutex::new(Vec::<SubmissionErrorSummary>::new()));
 
     // Spawn block tracker. Kept alive through the post-run confirmation wait —
     // do NOT abort it until after the wait loop.
@@ -381,33 +389,31 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         tracker_run_duration,
     ));
 
-    // Spawn worker tasks
+    // Spawn one lock-free worker task per disjoint signed pool partition.
+    let rpc_batch_size = (config.rpc_batch_size as usize).max(1);
     let start = Instant::now();
-    let mut handles = vec![];
-    for dispatcher in submitters {
+    let mut handles = Vec::with_capacity(worker_pools.len());
+    for (pool, dispatcher) in worker_pools.into_iter().zip(submitters) {
         let tracker = tracker.clone();
         let attempted_count = attempted_count.clone();
         let sent_count = sent_count.clone();
         let error_count = error_count.clone();
-        let submission_errors = submission_errors.clone();
         let metrics = metrics.clone();
-        let pre_signed = pre_signed.clone();
-        let submit_log = submit_log.clone();
 
         let handle = tokio::spawn(async move {
-            run_worker(
+            run_partitioned_worker(
                 dispatcher,
                 tracker,
                 attempted_count,
                 sent_count,
                 error_count,
-                submission_errors,
                 metrics,
                 duration,
                 target_tps as f64,
                 start,
-                pre_signed,
-                submit_log,
+                pool,
+                rpc_batch_size,
+                record_submit_log,
             )
             .await
         });
@@ -430,20 +436,26 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         .await;
     });
 
-    // Wait for all workers to complete
+    // Wait for all workers to complete and merge per-worker logs/errors lock-free.
     let workers = futures::future::join_all(handles).await;
-    drop(pre_signed);
     timeline_handle.abort();
+    let mut merged_submit_log: Vec<(B256, u64, TransactionType)> = Vec::new();
+    let mut merged_errors: Vec<SubmissionErrorSummary> = Vec::new();
     for completion in workers {
-        if let Err(error) = completion.map_err(anyhow::Error::from).and_then(|r| r) {
-            tracker_handle.abort();
-            return Err(error);
+        match completion.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(output) => {
+                merged_submit_log.extend(output.submit_log);
+                merged_errors.extend(output.errors);
+            }
+            Err(error) => {
+                tracker_handle.abort();
+                return Err(error);
+            }
         }
     }
     let load_duration = start.elapsed();
-    if let (Some(path), Some(log)) = (&submit_log_path, &submit_log) {
-        let entries = std::mem::take(&mut *log.lock().unwrap());
-        write_submit_log(path, &entries)
+    if let Some(path) = &submit_log_path {
+        write_submit_log(path, &merged_submit_log)
             .map_err(|e| anyhow::anyhow!("Failed to write submit log {}: {}", path.display(), e))?;
     }
 
@@ -493,16 +505,13 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     tracker_handle.abort();
 
     let total_duration = start.elapsed();
-    let attempted = attempted_count.load(Ordering::SeqCst);
-    let sent = sent_count.load(Ordering::SeqCst);
+    let attempted = attempted_count.load(Ordering::Acquire);
+    let sent = sent_count.load(Ordering::Acquire);
     let confirmed = tracker.confirmed_count();
     let pending = tracker.pending_count();
-    let errors = error_count.load(Ordering::SeqCst);
+    let errors = error_count.load(Ordering::Acquire);
     let stats = tracker.statistics();
-    let submission_errors = {
-        let summaries = submission_errors.lock().await.clone();
-        merge_submission_error_summaries(summaries)
-    };
+    let submission_errors = merge_submission_error_summaries(merged_errors);
     let outcomes = tracker.outcome_counts();
     let (valid, invalid_reason) = crate::types::with_revert_reason(
         benchmark_validity(attempted, sent, errors, confirmed, pending),
@@ -560,13 +569,216 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     Ok((result, gas_price))
 }
 
-/// Worker: claims the next pre-signed tx and submits it at its scheduled time.
-///
-/// A worker that is late sends immediately, so slow responses delay sends
-/// instead of removing them from the offered load. A tx still unsent when the
-/// run ends is not attempted.
-/// Records submission errors back to the shared counter.
+struct WorkerOutput {
+    submit_log: Vec<(B256, u64, TransactionType)>,
+    errors: Vec<SubmissionErrorSummary>,
+}
+
+fn is_spot_method(method: TransactionType) -> bool {
+    matches!(
+        method,
+        TransactionType::SpotPlace
+            | TransactionType::SpotCancel
+            | TransactionType::SpotTake
+            | TransactionType::SpotBatch
+            | TransactionType::SpotBatchTake
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
+fn record_submission_outcome(
+    batch_len: u32,
+    submit_time: Instant,
+    submit_wall: SystemTime,
+    outcome: Result<crate::submission::rpc::SubmissionResult>,
+    tracker: &LatencyTracker,
+    sent_count: &AtomicU32,
+    error_count: &AtomicU32,
+    metrics: &MetricsExporter,
+    record_submit_log: bool,
+    local_submit_log: &mut Vec<(B256, u64, TransactionType)>,
+    local_errors: &mut Vec<SubmissionErrorSummary>,
+) -> Result<()> {
+    match outcome {
+        Ok(result) => {
+            let accepted = result.accepted_txs.len() as u32;
+            if accepted > 0 {
+                if result
+                    .accepted_txs
+                    .iter()
+                    .any(|tx| is_spot_method(tx.method))
+                {
+                    anyhow::ensure!(
+                        result.hashes.len() == result.accepted_txs.len()
+                            && result.accepted_txs.iter().zip(&result.hashes).all(
+                                |(tx, reply_hash)| {
+                                    !is_spot_method(tx.method)
+                                        || reply_hash.parse::<B256>().ok() == Some(tx.hash)
+                                }
+                            ),
+                        "RPC returned the wrong hash for a spot order transaction"
+                    );
+                }
+                for tx in &result.accepted_txs {
+                    tracker.record_submit_at(
+                        tx.hash,
+                        tx.nonce,
+                        tx.sender,
+                        tx.gas_limit,
+                        tx.method,
+                        submit_time,
+                    );
+                }
+                if record_submit_log {
+                    let micros = unix_micros(submit_wall);
+                    local_submit_log.extend(
+                        result
+                            .accepted_txs
+                            .iter()
+                            .map(|tx| (tx.hash, micros, tx.method)),
+                    );
+                }
+                metrics.inc_transactions_submitted(accepted as u64);
+                sent_count.fetch_add(accepted, Ordering::Relaxed);
+            }
+            if result.errors > 0 {
+                metrics.inc_transactions_failed(result.errors as u64);
+                error_count.fetch_add(result.errors, Ordering::Relaxed);
+                local_errors.extend(result.error_summaries);
+            }
+        }
+        Err(e) => {
+            metrics.inc_transactions_failed(batch_len as u64);
+            error_count.fetch_add(batch_len, Ordering::Relaxed);
+            local_errors.push(SubmissionErrorSummary::new(e.to_string(), batch_len));
+        }
+    }
+    Ok(())
+}
+
+/// Lock-free worker draining an owned disjoint [`SignedPool`] partition with optional
+/// JSON-RPC batching (`rpc_batch_size > 1`) and local log/error buffering.
+#[allow(clippy::too_many_arguments)]
+async fn run_partitioned_worker(
+    dispatcher: Arc<Submitter>,
+    tracker: Arc<LatencyTracker>,
+    attempted_count: Arc<AtomicU32>,
+    sent_count: Arc<AtomicU32>,
+    error_count: Arc<AtomicU32>,
+    metrics: Arc<MetricsExporter>,
+    duration: Duration,
+    target_tps: f64,
+    start: Instant,
+    mut pool: SignedPool,
+    rpc_batch_size: usize,
+    record_submit_log: bool,
+) -> Result<WorkerOutput> {
+    let mut local_submit_log = Vec::new();
+    let mut local_errors = Vec::new();
+    let batch_size = rpc_batch_size.max(1);
+
+    let run_deadline = tokio::time::Instant::from_std(start + duration);
+
+    if batch_size == 1 {
+        loop {
+            let next = match tokio::time::timeout_at(run_deadline, pool.next()).await {
+                Ok(res) => res?,
+                Err(_) => break,
+            };
+            let Some((idx, signed_tx)) = next else {
+                break;
+            };
+            let offset = dispatch_offset(idx, target_tps);
+            if offset >= duration {
+                break;
+            }
+            let deadline = start + offset;
+            if deadline > Instant::now() {
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+            if start.elapsed() >= duration {
+                break;
+            }
+
+            attempted_count.fetch_add(1, Ordering::Relaxed);
+            let submit_time = Instant::now();
+            let submit_wall = SystemTime::now();
+            let outcome = dispatcher.submit_single(signed_tx).await;
+            record_submission_outcome(
+                1,
+                submit_time,
+                submit_wall,
+                outcome,
+                &tracker,
+                &sent_count,
+                &error_count,
+                &metrics,
+                record_submit_log,
+                &mut local_submit_log,
+                &mut local_errors,
+            )?;
+        }
+    } else {
+        loop {
+            let items =
+                match tokio::time::timeout_at(run_deadline, pool.next_batch(batch_size)).await {
+                    Ok(res) => res?,
+                    Err(_) => break,
+                };
+            if items.is_empty() {
+                break;
+            }
+            let first_offset = dispatch_offset(items[0].0, target_tps);
+            if first_offset >= duration {
+                break;
+            }
+            let batch_txs: Vec<_> = items
+                .into_iter()
+                .filter(|(idx, _)| dispatch_offset(*idx, target_tps) < duration)
+                .map(|(_, tx)| tx)
+                .collect();
+            if batch_txs.is_empty() {
+                break;
+            }
+            let deadline = start + first_offset;
+            if deadline > Instant::now() {
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+            if start.elapsed() >= duration {
+                break;
+            }
+
+            let batch_len = batch_txs.len() as u32;
+            attempted_count.fetch_add(batch_len, Ordering::Relaxed);
+            let submit_time = Instant::now();
+            let submit_wall = SystemTime::now();
+            let outcome = dispatcher.submit_batch(batch_txs).await;
+            record_submission_outcome(
+                batch_len,
+                submit_time,
+                submit_wall,
+                outcome,
+                &tracker,
+                &sent_count,
+                &error_count,
+                &metrics,
+                record_submit_log,
+                &mut local_submit_log,
+                &mut local_errors,
+            )?;
+        }
+    }
+
+    Ok(WorkerOutput {
+        submit_log: local_submit_log,
+        errors: local_errors,
+    })
+}
+
+/// Worker: claims the next pre-signed tx from a shared pool and submits it at its scheduled time.
+///
+/// Retained for shared-schedule tests; buffers logs and errors locally and flushes once on exit.
+#[allow(clippy::too_many_arguments, dead_code)]
 async fn run_worker(
     dispatcher: Arc<Submitter>,
     tracker: Arc<LatencyTracker>,
@@ -581,85 +793,59 @@ async fn run_worker(
     pre_signed: Arc<Mutex<SignedPool>>,
     submit_log: Option<SubmitLog>,
 ) -> Result<()> {
+    let record_submit_log = submit_log.is_some();
+    let mut local_submit_log = Vec::new();
+    let mut local_errors = Vec::new();
+    let mut result = Ok(());
+
     loop {
-        let Some((idx, signed_tx)) = pre_signed.lock().await.next().await? else {
+        let next = pre_signed.lock().await.next().await?;
+        let Some((idx, signed_tx)) = next else {
             break;
         };
         let offset = dispatch_offset(idx, target_tps);
         if offset >= duration {
             break;
         }
-        tokio::time::sleep_until((start + offset).into()).await;
+        let deadline = start + offset;
+        if deadline > Instant::now() {
+            tokio::time::sleep_until(deadline.into()).await;
+        }
         if start.elapsed() >= duration {
             break;
         }
 
-        attempted_count.fetch_add(1, Ordering::SeqCst);
+        attempted_count.fetch_add(1, Ordering::Relaxed);
         let submit_time = Instant::now();
         let submit_wall = SystemTime::now();
-
-        match dispatcher.submit_single(signed_tx).await {
-            Ok(result) => {
-                let accepted = result.accepted_txs.len() as u32;
-                if accepted > 0 {
-                    if matches!(
-                        result.accepted_txs[0].method,
-                        TransactionType::SpotPlace
-                            | TransactionType::SpotCancel
-                            | TransactionType::SpotTake
-                            | TransactionType::SpotBatch
-                            | TransactionType::SpotBatchTake
-                    ) {
-                        anyhow::ensure!(
-                            accepted == 1
-                                && result.hashes.len() == 1
-                                && result.hashes[0].parse::<B256>().ok()
-                                    == Some(result.accepted_txs[0].hash),
-                            "RPC returned the wrong hash for a spot order transaction"
-                        );
-                    }
-                    for tx in &result.accepted_txs {
-                        tracker.record_submit_at(
-                            tx.hash,
-                            tx.nonce,
-                            tx.sender,
-                            tx.gas_limit,
-                            tx.method,
-                            submit_time,
-                        );
-                    }
-                    if let Some(log) = &submit_log {
-                        let micros = unix_micros(submit_wall);
-                        log.lock().unwrap().extend(
-                            result
-                                .accepted_txs
-                                .iter()
-                                .map(|tx| (tx.hash, micros, tx.method)),
-                        );
-                    }
-                    metrics.inc_transactions_submitted(accepted as u64);
-                    sent_count.fetch_add(accepted, Ordering::SeqCst);
-                }
-                if result.errors > 0 {
-                    metrics.inc_transactions_failed(result.errors as u64);
-                    error_count.fetch_add(result.errors, Ordering::SeqCst);
-                    submission_errors
-                        .lock()
-                        .await
-                        .extend(result.error_summaries);
-                }
-            }
-            Err(e) => {
-                metrics.inc_transactions_failed(1);
-                error_count.fetch_add(1, Ordering::SeqCst);
-                submission_errors
-                    .lock()
-                    .await
-                    .push(SubmissionErrorSummary::new(e.to_string(), 1));
-            }
+        let outcome = dispatcher.submit_single(signed_tx).await;
+        if let Err(err) = record_submission_outcome(
+            1,
+            submit_time,
+            submit_wall,
+            outcome,
+            &tracker,
+            &sent_count,
+            &error_count,
+            &metrics,
+            record_submit_log,
+            &mut local_submit_log,
+            &mut local_errors,
+        ) {
+            result = Err(err);
+            break;
         }
     }
-    Ok(())
+
+    if let Some(log) = submit_log
+        && !local_submit_log.is_empty()
+    {
+        log.lock().unwrap().extend(local_submit_log);
+    }
+    if !local_errors.is_empty() {
+        submission_errors.lock().await.extend(local_errors);
+    }
+    result
 }
 
 /// Timeline task: captures per-second metrics snapshot.
@@ -883,6 +1069,7 @@ mod tests {
             target_tps: 2,
             worker_count: 1,
             batch_size: 10,
+            rpc_batch_size: 1,
             submission_method: SubmissionMethod::Http,
             retry_profile: "off".to_string(),
             finality_confirmations: 0,
@@ -897,6 +1084,8 @@ mod tests {
             evm_pairs: vec![],
             evm_nfts: vec![],
             mix: Default::default(),
+            orderbook_markets: crate::generators::orderbook::DEFAULT_MARKETS,
+            orderbook_wire: Default::default(),
         }
     }
 
@@ -992,6 +1181,7 @@ mod tests {
             target_tps: 50,
             worker_count: 2,
             batch_size: 100,
+            rpc_batch_size: 1,
             submission_method: crate::config::SubmissionMethod::Http,
             retry_profile: "light".to_string(),
             finality_confirmations: 0,
@@ -1006,6 +1196,8 @@ mod tests {
             evm_pairs: vec![],
             evm_nfts: vec![],
             mix: Default::default(),
+            orderbook_markets: crate::generators::orderbook::DEFAULT_MARKETS,
+            orderbook_wire: Default::default(),
         };
         let _ = config;
     }
@@ -1824,5 +2016,70 @@ mod tests {
     #[should_panic(expected = "unexpected rpc method")]
     fn test_sustained_missing_nonce_rpc_response_panics_on_unexpected_method() {
         sustained_missing_nonce_rpc_response("eth_chainId");
+    }
+
+    #[tokio::test]
+    async fn partitioned_worker_uses_jsonrpc_batching_and_validates_spot_hashes() {
+        let server = MockServer::start().await;
+        let txs: Vec<SignedTxWithMetadata> = (1..=8u64)
+            .map(|n| {
+                let mut tx = sample_signed_tx(n);
+                tx.method = TransactionType::SpotBatch;
+                tx.hash = B256::with_last_byte(n as u8);
+                tx
+            })
+            .collect();
+        let expected_hashes: Vec<String> = txs.iter().map(|t| format!("{:?}", t.hash)).collect();
+
+        let batch_counter = Arc::new(AtomicU32::new(0));
+        let counter_for_mock = batch_counter.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let items = body.as_array().expect("JSON-RPC batch array");
+                assert_eq!(items.len(), 4, "expected rpc_batch_size=4 per HTTP POST");
+                let batch_idx = counter_for_mock.fetch_add(1, Ordering::Relaxed) as usize;
+                let responses: Vec<_> = (0..items.len())
+                    .map(|i| {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": i,
+                            "result": expected_hashes[batch_idx * 4 + i],
+                        })
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(responses)
+            })
+            .mount(&server)
+            .await;
+
+        let tracker = Arc::new(LatencyTracker::new());
+        let attempted = Arc::new(AtomicU32::new(0));
+        let sent = Arc::new(AtomicU32::new(0));
+        let errors = Arc::new(AtomicU32::new(0));
+        let output = run_partitioned_worker(
+            make_submitter(&server.uri()),
+            tracker.clone(),
+            attempted.clone(),
+            sent.clone(),
+            errors.clone(),
+            test_metrics(),
+            Duration::from_secs(5),
+            10_000.0,
+            Instant::now(),
+            SignedPool::ready(txs),
+            4,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(batch_counter.load(Ordering::Relaxed), 2);
+        assert_eq!(attempted.load(Ordering::Acquire), 8);
+        assert_eq!(sent.load(Ordering::Acquire), 8);
+        assert_eq!(errors.load(Ordering::Acquire), 0);
+        assert_eq!(tracker.pending_count(), 8);
+        assert_eq!(output.submit_log.len(), 8);
+        assert!(output.errors.is_empty());
     }
 }

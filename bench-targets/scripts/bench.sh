@@ -47,7 +47,10 @@ while [[ $# -gt 0 ]]; do
         --dev)         DEV="true";       shift ;;
         --test-mode)   TEST_MODE="$2";  shift 2 ;;
         --mix)         MIX="$2";        shift 2 ;;
-        --orderbook-batch-size) ORDERBOOK_ARGS=(--orderbook-batch-size "$2"); shift 2 ;;
+        --orderbook-batch-size) ORDERBOOK_ARGS+=(--orderbook-batch-size "$2"); shift 2 ;;
+        --orderbook-markets)    ORDERBOOK_ARGS+=(--orderbook-markets "$2"); shift 2 ;;
+        --orderbook-wire)       ORDERBOOK_ARGS+=(--orderbook-wire "$2"); shift 2 ;;
+        --rpc-batch-size)       ORDERBOOK_ARGS+=(--rpc-batch-size "$2"); shift 2 ;;
         --help|-h)
             sed -n '2,4p' "$0"; echo ""
             echo "Usage: $0 [options]"
@@ -68,6 +71,9 @@ while [[ $# -gt 0 ]]; do
             echo "  --test-mode <mode>   transfer|evm (default: transfer)"
             echo "  --mix <name>         default|judged|orderbook|orderbook-batch|orderbook-batch-seeded (special mixes use 400 senders)"
             echo "  --orderbook-batch-size <n>  Actions per order-book group (default: 4)"
+            echo "  --orderbook-markets <n>     Spot markets for orderbook-batch (default: 3)"
+            echo "  --orderbook-wire <fmt>      Order-book wire format: dxa2|dxa3 (default: dxa2)"
+            echo "  --rpc-batch-size <n>        Txs per JSON-RPC POST in sustained mode (default: 1)"
             exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -110,7 +116,7 @@ case "${MIX}" in
             echo "ERROR: --mix judged pins 400 senders; drop --senders ${SENDERS}" >&2; exit 1
         fi
         TEST_MODE="evm" SENDERS=400 ;;
-    orderbook|orderbook-batch|orderbook-batch-seeded)
+    orderbook|orderbook-batch-seeded)
         if [[ "${CHAIN}" != "diesis" || "${MODE}" != "sustained" ]]; then
             echo "ERROR: --mix ${MIX} requires --chain diesis --mode sustained" >&2; exit 1
         fi
@@ -121,6 +127,16 @@ case "${MIX}" in
             echo "ERROR: --mix ${MIX} requires the Diesis observer for finalized action counts" >&2; exit 1
         fi
         TEST_MODE="evm" SENDERS=400
+        OBSERVER_MIX_ARGS=(--orderbook) ;;
+    orderbook-batch)
+        if [[ "${CHAIN}" != "diesis" || "${MODE}" != "sustained" ]]; then
+            echo "ERROR: --mix ${MIX} requires --chain diesis --mode sustained" >&2; exit 1
+        fi
+        if [[ "${BENCH_DIESIS_OBSERVE:-true}" != "true" ]]; then
+            echo "ERROR: --mix ${MIX} requires the Diesis observer for finalized action counts" >&2; exit 1
+        fi
+        TEST_MODE="evm"
+        [[ "${SENDERS_SET}" == "false" ]] && SENDERS=400
         OBSERVER_MIX_ARGS=(--orderbook) ;;
     *) echo "ERROR: Unknown mix '${MIX}'. Use: default, judged, orderbook, orderbook-batch, orderbook-batch-seeded" >&2; exit 1 ;;
 esac

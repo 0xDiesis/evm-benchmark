@@ -4,7 +4,60 @@ use crate::types::{
 use anyhow::Result;
 use rand::Rng;
 use reqwest::Client;
+use reqwest::header::CONTENT_TYPE;
+use serde::Deserialize;
 use tracing::debug;
+
+#[derive(Deserialize)]
+struct BatchRpcError {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BatchRpcResponseItem {
+    id: Option<serde_json::Value>,
+    result: Option<serde_json::Value>,
+    error: Option<BatchRpcError>,
+}
+
+/// Serialize a JSON-RPC 2.0 batch of `eth_sendRawTransaction` calls directly into
+/// a pre-sized byte buffer without allocating intermediate `serde_json::Value` trees.
+fn encode_batch_jsonrpc_body(txs: &[SignedTxWithMetadata]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let hex_bytes: usize = txs.iter().map(|tx| tx.encoded.len() * 2).sum();
+    let mut out = Vec::with_capacity(2 + txs.len() * 88 + hex_bytes);
+    out.push(b'[');
+    for (i, tx) in txs.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(
+            br#"{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x"#,
+        );
+        for &byte in &tx.encoded {
+            out.push(HEX[(byte >> 4) as usize]);
+            out.push(HEX[(byte & 0x0f) as usize]);
+        }
+        out.extend_from_slice(br#""],"id":"#);
+        let mut id_buf = [0u8; 20];
+        let mut n = i;
+        let mut pos = id_buf.len();
+        if n == 0 {
+            pos -= 1;
+            id_buf[pos] = b'0';
+        } else {
+            while n > 0 {
+                pos -= 1;
+                id_buf[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        out.extend_from_slice(&id_buf[pos..]);
+        out.push(b'}');
+    }
+    out.push(b']');
+    out
+}
 
 #[derive(Clone, Copy, Debug)]
 struct RetryProfile {
@@ -131,19 +184,70 @@ impl RpcSubmitter {
     }
 
     pub async fn submit_batch(&self, txs: Vec<SignedTxWithMetadata>) -> Result<SubmissionResult> {
+        self.submit_batch_or_return(txs)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// Submit a batch while returning ownership of `txs` on transport/dispatcher errors
+    /// so failover avoids cloning transaction payloads on the happy path.
+    pub(crate) async fn submit_batch_or_return(
+        &self,
+        txs: Vec<SignedTxWithMetadata>,
+    ) -> std::result::Result<SubmissionResult, (anyhow::Error, Vec<SignedTxWithMetadata>)> {
         // Unit tests use a sentinel scheme to exercise dispatcher-level failover branches
         // without relying on malformed client state or external transport faults.
         if self.rpc_url.scheme() == "testerr" {
-            anyhow::bail!("forced rpc submitter error");
+            return Err((anyhow::anyhow!("forced rpc submitter error"), txs));
+        }
+        if txs.is_empty() {
+            return Ok(SubmissionResult {
+                submitted: 0,
+                errors: 0,
+                hashes: vec![],
+                accepted_txs: vec![],
+                pool_full_txs: vec![],
+                error_summaries: vec![],
+            });
+        }
+
+        // Fast path: single chunk fits in one JSON-RPC batch request with zero tx clones.
+        let chunk_cap = (self.batch_size as usize).max(1);
+        if txs.len() <= chunk_cap {
+            let chunk_len = txs.len() as u32;
+            let result = self
+                .submit_batch_jsonrpc_owned(txs)
+                .await
+                .unwrap_or_else(|e| {
+                    debug!(error = %e, chunk_len, "RPC batch error");
+                    SubmissionResult {
+                        submitted: 0,
+                        errors: chunk_len,
+                        hashes: vec![],
+                        accepted_txs: vec![],
+                        pool_full_txs: vec![],
+                        error_summaries: vec![SubmissionErrorSummary::new(
+                            e.to_string(),
+                            chunk_len,
+                        )],
+                    }
+                });
+            return Ok(result);
         }
 
         // Send all sub-batches concurrently to saturate the RPC endpoint.
         use futures::future::join_all;
 
-        let chunks: Vec<Vec<SignedTxWithMetadata>> = txs
-            .chunks(self.batch_size as usize)
-            .map(|c| c.to_vec())
-            .collect();
+        let mut chunks: Vec<Vec<SignedTxWithMetadata>> =
+            Vec::with_capacity(txs.len().div_ceil(chunk_cap));
+        let mut iter = txs.into_iter();
+        loop {
+            let chunk: Vec<SignedTxWithMetadata> = iter.by_ref().take(chunk_cap).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
 
         let futures: Vec<_> = chunks
             .into_iter()
@@ -153,27 +257,29 @@ impl RpcSubmitter {
                 let batch_size = self.batch_size;
                 let self_retry = self.retry_profile;
                 async move {
-                    // Create a temporary submitter using the shared client
+                    let chunk_len = chunk.len() as u32;
                     let sub = RpcSubmitter {
                         rpc_url: url,
                         batch_size,
                         client: submitter,
                         retry_profile: self_retry,
                     };
-                    sub.submit_batch_jsonrpc(&chunk).await.unwrap_or_else(|e| {
-                        debug!(error = %e, chunk_len = chunk.len(), "RPC batch error");
-                        SubmissionResult {
-                            submitted: 0,
-                            errors: chunk.len() as u32,
-                            hashes: vec![],
-                            accepted_txs: vec![],
-                            pool_full_txs: vec![],
-                            error_summaries: vec![SubmissionErrorSummary::new(
-                                e.to_string(),
-                                chunk.len() as u32,
-                            )],
-                        }
-                    })
+                    sub.submit_batch_jsonrpc_owned(chunk)
+                        .await
+                        .unwrap_or_else(|e| {
+                            debug!(error = %e, chunk_len, "RPC batch error");
+                            SubmissionResult {
+                                submitted: 0,
+                                errors: chunk_len,
+                                hashes: vec![],
+                                accepted_txs: vec![],
+                                pool_full_txs: vec![],
+                                error_summaries: vec![SubmissionErrorSummary::new(
+                                    e.to_string(),
+                                    chunk_len,
+                                )],
+                            }
+                        })
                 }
             })
             .collect();
@@ -213,24 +319,15 @@ impl RpcSubmitter {
 
     /// Submit a batch as a single JSON-RPC batch request (one HTTP POST for N txs).
     ///
-    /// Builds a JSON array of `eth_sendRawTransaction` calls and sends as one
-    /// request, then parses the array response. This eliminates per-tx HTTP
-    /// round-trip overhead.
-    async fn submit_batch_jsonrpc(&self, txs: &[SignedTxWithMetadata]) -> Result<SubmissionResult> {
-        // Build batch request body: [{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x..."],"id":0}, ...]
-        let batch: Vec<serde_json::Value> = txs
-            .iter()
-            .enumerate()
-            .map(|(i, tx)| {
-                let hex = format!("0x{}", hex::encode(&tx.encoded));
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "eth_sendRawTransaction",
-                    "params": [hex],
-                    "id": i
-                })
-            })
-            .collect();
+    /// Builds a JSON array of `eth_sendRawTransaction` calls directly into a byte
+    /// buffer and sends as one request, then parses the array response while moving
+    /// accepted transactions without cloning raw payloads.
+    async fn submit_batch_jsonrpc_owned(
+        &self,
+        txs: Vec<SignedTxWithMetadata>,
+    ) -> Result<SubmissionResult> {
+        let tx_count = txs.len();
+        let body_bytes = encode_batch_jsonrpc_body(&txs);
 
         let retry = self.retry_profile;
         let mut last_err: Option<anyhow::Error> = None;
@@ -240,7 +337,8 @@ impl RpcSubmitter {
             match self
                 .client
                 .post(self.rpc_url.clone())
-                .json(&batch)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body_bytes.clone())
                 .send()
                 .await
             {
@@ -270,31 +368,35 @@ impl RpcSubmitter {
             return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HTTP request failed")));
         };
 
-        let body: serde_json::Value = resp
-            .json()
+        let raw_bytes = resp
+            .bytes()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to parse batch response: {}", e))?;
+        let trimmed = raw_bytes
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|pos| &raw_bytes[pos..])
+            .unwrap_or(&raw_bytes);
+        if !trimmed.starts_with(b"[") {
+            let _: serde_json::Value = serde_json::from_slice(&raw_bytes)
+                .map_err(|e| anyhow::anyhow!("Failed to parse batch response: {}", e))?;
+            anyhow::bail!("Expected JSON array response from batch RPC");
+        }
+        let responses: Vec<BatchRpcResponseItem> = serde_json::from_slice(&raw_bytes)
+            .map_err(|e| anyhow::anyhow!("Failed to parse batch response: {}", e))?;
 
-        // Parse response array
-        let responses = body
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("Expected JSON array response from batch RPC"))?;
-
-        let mut hashes = Vec::with_capacity(txs.len());
-        let mut accepted_txs = Vec::with_capacity(txs.len());
+        let mut hashes = Vec::with_capacity(tx_count);
+        let mut accepted_txs = Vec::with_capacity(tx_count);
         let mut pool_full_txs = Vec::new();
-        let mut outcomes: Vec<Option<Result<String, String>>> = vec![None; txs.len()];
+        let mut outcomes: Vec<Option<Result<String, (String, bool)>>> = vec![None; tx_count];
         let mut error_summaries = Vec::new();
 
         // Collect unique error messages for diagnostics (cap at 3 distinct messages)
         let mut seen_errors: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-        for item in responses.iter() {
-            // Use the response `id` to map back to the original tx.
-            // If the id is missing or non-numeric, skip the tx mapping rather
-            // than silently defaulting to index 0.
-            let tx_idx = item.get("id").and_then(|v| v.as_u64()).map(|v| v as usize);
-            let Some(idx) = tx_idx.filter(|idx| *idx < txs.len()) else {
+        for item in responses {
+            let tx_idx = item.id.and_then(|v| v.as_u64()).map(|v| v as usize);
+            let Some(idx) = tx_idx.filter(|idx| *idx < tx_count) else {
                 error_summaries.push(SubmissionErrorSummary::new(
                     "RPC batch response missing valid id",
                     1,
@@ -310,37 +412,36 @@ impl RpcSubmitter {
                 continue;
             }
 
-            if let Some(result) = item.get("result").and_then(|r| r.as_str()) {
-                outcomes[idx] = Some(Ok(result.to_string()));
+            if let Some(result) = item.result.and_then(|r| r.as_str().map(ToOwned::to_owned)) {
+                outcomes[idx] = Some(Ok(result));
             } else {
                 let err_msg = item
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("unknown error")
-                    .to_string();
+                    .error
+                    .and_then(|e| e.message)
+                    .unwrap_or_else(|| "unknown error".to_string());
                 if seen_errors.len() < 3 && seen_errors.insert(err_msg.clone()) {
                     debug!(tx_idx = idx, error = %err_msg, "RPC tx rejected");
                 }
-                if err_msg.contains("txpool is full") {
-                    pool_full_txs.push(txs[idx].clone());
-                }
+                let is_pool_full = err_msg.contains("txpool is full");
                 error_summaries.push(SubmissionErrorSummary::new(err_msg.clone(), 1));
-                outcomes[idx] = Some(Err(err_msg));
+                outcomes[idx] = Some(Err((err_msg, is_pool_full)));
             }
         }
 
         let mut submitted = 0u32;
         let mut errors = 0u32;
-        for (idx, outcome) in outcomes.into_iter().enumerate() {
+        for (tx, outcome) in txs.into_iter().zip(outcomes) {
             match outcome {
                 Some(Ok(hash)) => {
                     submitted += 1;
                     hashes.push(hash);
-                    accepted_txs.push(txs[idx].clone());
+                    accepted_txs.push(tx);
                 }
-                Some(Err(_)) => {
+                Some(Err((_, is_pool_full))) => {
                     errors += 1;
+                    if is_pool_full {
+                        pool_full_txs.push(tx);
+                    }
                 }
                 None => {
                     errors += 1;

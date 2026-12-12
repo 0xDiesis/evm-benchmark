@@ -334,6 +334,7 @@ async fn test_burst_mode_end_to_end() {
         target_tps: 100,
         worker_count: 1,
         batch_size: 100,
+        rpc_batch_size: 1,
         submission_method: evm_benchmark::config::SubmissionMethod::Http,
         retry_profile: "light".to_string(),
         finality_confirmations: 0,
@@ -348,6 +349,8 @@ async fn test_burst_mode_end_to_end() {
         evm_pairs: vec![],
         evm_nfts: vec![],
         mix: Default::default(),
+        orderbook_markets: 3,
+        orderbook_wire: Default::default(),
     };
 
     let result = evm_benchmark::run_burst(&config).await;
@@ -408,6 +411,7 @@ async fn test_burst_mode_ws_submission() {
         target_tps: 100,
         worker_count: 1,
         batch_size: 50,
+        rpc_batch_size: 1,
         submission_method: evm_benchmark::config::SubmissionMethod::WebSocket,
         retry_profile: "light".to_string(),
         finality_confirmations: 0,
@@ -422,6 +426,8 @@ async fn test_burst_mode_ws_submission() {
         evm_pairs: vec![],
         evm_nfts: vec![],
         mix: Default::default(),
+        orderbook_markets: 3,
+        orderbook_wire: Default::default(),
     };
 
     let result = evm_benchmark::run_burst(&config).await;

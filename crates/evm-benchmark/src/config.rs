@@ -1,3 +1,4 @@
+use crate::generators::orderbook_wire::OrderBookWire;
 use crate::types::{ExecutionMode, Mix, TestMode};
 use alloy_primitives::Address;
 use clap::Parser;
@@ -68,6 +69,14 @@ pub struct Args {
     #[arg(long, default_value_t = crate::generators::orderbook::DEFAULT_BATCH_SIZE, value_parser = clap::value_parser!(u16).range(1..))]
     pub orderbook_batch_size: u16,
 
+    /// Number of spot markets for order-book mixes (default: 3, max: 256).
+    #[arg(long, default_value_t = crate::generators::orderbook::DEFAULT_MARKETS, value_parser = clap::value_parser!(u16).range(1..=256))]
+    pub orderbook_markets: u16,
+
+    /// Wire format for order-book batch transactions: dxa2 or dxa3.
+    #[arg(long, default_value = "dxa2")]
+    pub orderbook_wire: String,
+
     // Burst parameters
     /// Number of transactions
     #[arg(long, default_value = "10000")]
@@ -111,6 +120,10 @@ pub struct Args {
     /// Batch size for RPC submission
     #[arg(long, default_value = "100")]
     pub batch_size: u32,
+
+    /// Transactions per JSON-RPC batch POST in sustained mode (1 = single-tx requests).
+    #[arg(long, default_value = "1")]
+    pub rpc_batch_size: u32,
 
     /// Submission method: http or websocket
     #[arg(long, default_value = "http")]
@@ -197,6 +210,8 @@ pub struct Config {
     pub target_tps: u32,
     pub worker_count: u32,
     pub batch_size: u32,
+    /// Transactions per JSON-RPC batch POST in sustained mode (1 = single-tx requests).
+    pub rpc_batch_size: u32,
     pub submission_method: SubmissionMethod,
     pub retry_profile: String,
     pub finality_confirmations: u32,
@@ -220,6 +235,10 @@ pub struct Config {
     pub evm_nfts: Vec<alloy_primitives::Address>,
     /// EVM workload mix.
     pub mix: Mix,
+    /// Number of spot markets for `orderbook-batch`.
+    pub orderbook_markets: u16,
+    /// Wire encoding for `orderbook-batch` (`dxa2` or `dxa3`).
+    pub orderbook_wire: OrderBookWire,
 }
 
 impl Args {
@@ -240,6 +259,17 @@ impl Args {
         }
         if self.batch_size == 0 {
             anyhow::bail!("--batch-size must be greater than 0");
+        }
+        if self.rpc_batch_size == 0 {
+            anyhow::bail!("--rpc-batch-size must be greater than 0");
+        }
+        if self.orderbook_markets == 0
+            || self.orderbook_markets > crate::generators::orderbook::MAX_MARKETS
+        {
+            anyhow::bail!(
+                "--orderbook-markets must be between 1 and {}",
+                crate::generators::orderbook::MAX_MARKETS
+            );
         }
         if self.txs == 0 {
             anyhow::bail!("--txs must be greater than 0");
@@ -284,7 +314,19 @@ impl Args {
             );
         }
 
-        // Parse comma-separated RPC endpoints
+        let orderbook_wire =
+            OrderBookWire::from_str(&self.orderbook_wire).map_err(|e| anyhow::anyhow!(e))?;
+        if self.orderbook_markets != crate::generators::orderbook::DEFAULT_MARKETS
+            && !matches!(mix, Mix::OrderBookBatch(_))
+        {
+            anyhow::bail!("--orderbook-markets != 3 requires --mix orderbook-batch");
+        }
+        if orderbook_wire != OrderBookWire::Dxa2 && !matches!(mix, Mix::OrderBookBatch(_)) {
+            anyhow::bail!(
+                "--orderbook-wire {} requires --mix orderbook-batch",
+                orderbook_wire.as_str()
+            );
+        }
         let rpc_urls: Result<Vec<Url>, _> = self
             .rpc_endpoints
             .split(',')
@@ -337,6 +379,7 @@ impl Args {
             target_tps: self.tps,
             worker_count: self.workers,
             batch_size: self.batch_size,
+            rpc_batch_size: self.rpc_batch_size,
             submission_method,
             retry_profile: self.retry_profile,
             finality_confirmations: self.finality_confirmations,
@@ -351,6 +394,8 @@ impl Args {
             evm_pairs,
             evm_nfts,
             mix,
+            orderbook_markets: self.orderbook_markets,
+            orderbook_wire,
         })
     }
 }
@@ -420,6 +465,8 @@ mod tests {
             execution: "burst".to_string(),
             mix: "default".into(),
             orderbook_batch_size: crate::generators::orderbook::DEFAULT_BATCH_SIZE,
+            orderbook_markets: crate::generators::orderbook::DEFAULT_MARKETS,
+            orderbook_wire: "dxa2".into(),
             txs: 100,
             senders: 10,
             waves: 4,
@@ -428,6 +475,7 @@ mod tests {
             tps: 100,
             workers: 8,
             batch_size: 50,
+            rpc_batch_size: 1,
             submission_method: submission_method.to_string(),
             retry_profile: "light".to_string(),
             finality_confirmations: 0,
@@ -719,5 +767,53 @@ mod tests {
                 .to_string()
                 .contains("Invalid address in BENCH_EVM_TOKENS")
         );
+    }
+
+    #[test]
+    fn orderbook_scaling_and_rpc_batch_flags_parse_and_validate() {
+        let args = Args::try_parse_from([
+            "evm-benchmark",
+            "--test",
+            "evm",
+            "--execution",
+            "sustained",
+            "--mix",
+            "orderbook-batch",
+            "--orderbook-markets",
+            "16",
+            "--orderbook-batch-size",
+            "128",
+            "--orderbook-wire",
+            "dxa3",
+            "--rpc-batch-size",
+            "16",
+            "--senders",
+            "640",
+        ])
+        .unwrap();
+        let config = args.into_config().unwrap();
+        assert_eq!(config.orderbook_markets, 16);
+        assert_eq!(config.orderbook_wire, OrderBookWire::Dxa3);
+        assert_eq!(config.rpc_batch_size, 16);
+        assert_eq!(config.mix, Mix::OrderBookBatch(128));
+        assert_eq!(config.sender_count, 640);
+
+        let mut zero_rpc_batch = make_args("http://localhost:8545", "http");
+        zero_rpc_batch.rpc_batch_size = 0;
+        assert!(
+            zero_rpc_batch
+                .into_config()
+                .unwrap_err()
+                .to_string()
+                .contains("--rpc-batch-size must be greater than 0")
+        );
+
+        let mut bad_wire_mix = make_args("http://localhost:8545", "http");
+        bad_wire_mix.orderbook_wire = "dxa3".into();
+        assert!(bad_wire_mix.into_config().is_err());
+
+        let mut bad_markets_mix = make_args("http://localhost:8545", "http");
+        bad_markets_mix.orderbook_markets = 16;
+        assert!(bad_markets_mix.into_config().is_err());
     }
 }

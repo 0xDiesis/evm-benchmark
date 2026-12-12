@@ -5,6 +5,8 @@ pub mod evm_mix;
 /// The pinned judged mixed-EVM workload for Diesis speed runs.
 pub mod judged_mix;
 pub mod orderbook;
+/// DXA2 and DXA3 wire encoders for order-book action batches.
+pub mod orderbook_wire;
 /// Simple ETH transfer generator.
 pub mod simple_transfer;
 /// Direct EVM calls to the Diesis exchange precompiles.

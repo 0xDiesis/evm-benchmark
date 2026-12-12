@@ -941,6 +941,7 @@ mod tests {
             target_tps: 0,
             worker_count: 2,
             batch_size: 10,
+            rpc_batch_size: 1,
             submission_method: SubmissionMethod::Http,
             retry_profile: "off".to_string(),
             finality_confirmations: 0,
@@ -955,6 +956,8 @@ mod tests {
             evm_pairs: vec![],
             evm_nfts: vec![],
             mix: Default::default(),
+            orderbook_markets: crate::generators::orderbook::DEFAULT_MARKETS,
+            orderbook_wire: Default::default(),
         }
     }
 

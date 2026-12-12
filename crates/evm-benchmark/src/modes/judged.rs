@@ -8,14 +8,14 @@
 //! slots, and every one must succeed. The measured pool is then signed in plan
 //! order with each sender's nonces in sequence.
 
-use super::signed_pool::SignedPool;
+use super::signed_pool::{SignedPool, partition_tx_count};
 use crate::config::Config;
 use crate::generators::evm_mix::EvmTxDescriptor;
 use crate::generators::judged_mix::{
     self, ACTIVE_DEPTH_PER_SIDE, ACTIVE_LEVELS, Actors, Contracts, MAKER_LOTS, MARKETS, MID,
     RESERVE_LEVELS, RESERVE_OFFSET, SeededOrder, Skeleton,
 };
-use crate::generators::orderbook;
+use crate::generators::orderbook::{self, MarketSpec, RollingBookConfig};
 use crate::generators::spot_book::{self, Side};
 use crate::types::{Mix, SignedTxWithMetadata, TransactionType};
 use alloy_consensus::{SignableTransaction, TxLegacy};
@@ -55,15 +55,19 @@ pub struct Planned {
     pub desc: EvmTxDescriptor,
 }
 
-/// Build the judged pool for `total` transactions. Returns the signed pool in
-/// plan order and the run record written next to the report.
-pub(super) async fn prepare(
+/// Build partitioned per-worker signed pools for `total` transactions.
+///
+/// Each returned [`SignedPool`] owns a disjoint set of senders so workers run
+/// without shared pool lock contention while maintaining strict monotonic
+/// per-sender nonces.
+pub(super) async fn prepare_partitioned(
     config: &Config,
     client: &reqwest::Client,
     sender_keys: &[String],
     gas_price: u128,
     total: usize,
-) -> Result<(SignedPool, Value)> {
+    worker_count: usize,
+) -> Result<(Vec<SignedPool>, Value)> {
     let started = Instant::now();
     let signers: Vec<PrivateKeySigner> = sender_keys
         .iter()
@@ -75,6 +79,12 @@ pub(super) async fn prepare(
         "the judged mix needs the development governance key 0x01 first in BENCH_KEY (it creates markets and holds TEST-USD/stDS)"
     );
     let rolling = matches!(config.mix, Mix::OrderBookBatch(_));
+    let market_count = if rolling {
+        usize::from(config.orderbook_markets)
+    } else {
+        MARKETS.len()
+    };
+    let specs = orderbook::market_specs(market_count)?;
     let (actors, contracts, skeleton, group_size, batched) = match config.mix {
         Mix::OrderBook(size) | Mix::OrderBookBatch(size) | Mix::OrderBookBatchSeeded(size) => {
             let batched = !matches!(config.mix, Mix::OrderBook(_));
@@ -84,14 +94,37 @@ pub(super) async fn prepare(
             } else {
                 total
             };
+            let parsed_actors = if rolling {
+                orderbook::actors_scaled(&addresses)?
+            } else {
+                orderbook::actors(&addresses)?
+            };
             (
-                orderbook::actors(&addresses)?,
+                parsed_actors,
                 Contracts {
                     tokens: vec![],
                     nfts: vec![],
                 },
                 if rolling {
-                    orderbook::RollingBook::validate_size(size)?;
+                    // Validate overall capacity before any chain setup writes.
+                    let max_decoupled = (addresses.len() * 4 / 5 / 4)
+                        .min(addresses.len() - addresses.len() * 4 / 5);
+                    let est_partitions = worker_count
+                        .max(1)
+                        .min(max_decoupled.max(1))
+                        .min(total.max(1));
+                    let est_delay = orderbook::recommended_cancel_delay(
+                        (addresses.len() * 4 / 5) / est_partitions.max(1),
+                        size,
+                        specs.len(),
+                        est_partitions.div_ceil(specs.len()),
+                    );
+                    orderbook::RollingBook::validate_scaled(
+                        size,
+                        specs.len(),
+                        est_partitions,
+                        est_delay,
+                    )?;
                     // Seed only the active ladder. Deep targets are created by the load.
                     Skeleton { slots: vec![] }
                 } else {
@@ -133,7 +166,8 @@ pub(super) async fn prepare(
         .collect();
     let mut sender = SetupSender::new(client.clone(), config, keyring.clone(), gas_price);
 
-    let created = create_markets(&mut sender, client, config.rpc.as_str()).await?;
+    let created =
+        create_markets_for_specs(&mut sender, client, config.rpc.as_str(), &specs).await?;
     sender
         .run(
             "fund traders and mint holdings",
@@ -143,38 +177,170 @@ pub(super) async fn prepare(
     sender
         .run("trader deposits", deposit_batch(&actors))
         .await?;
-    let cancel_owners =
-        (group_size != 0).then(|| orderbook::cancel_owners(&skeleton, group_size, &actors));
-    let (seeds, reserve_slots) = seed_batch_with_owners(&actors, &cancels, cancel_owners.as_ref());
+    let active_depth = if rolling {
+        orderbook::rolling_active_depth_per_side(group_size, specs.len())
+    } else {
+        ACTIVE_DEPTH_PER_SIDE
+    };
+    let (seeds, reserve_slots) =
+        if rolling && (specs.len() > MARKETS.len() || active_depth > ACTIVE_DEPTH_PER_SIDE) {
+            (
+                seed_rolling_markets(&actors, &specs, active_depth, group_size),
+                Vec::new(),
+            )
+        } else {
+            let cancel_owners =
+                (group_size != 0).then(|| orderbook::cancel_owners(&skeleton, group_size, &actors));
+            seed_batch_with_owners(&actors, &cancels, cancel_owners.as_ref())
+        };
     let receipts = sender.run("seed books", seeds).await?;
     let reserve = collect_reserve(&reserve_slots, &receipts)?;
-    let mut nonces = sender.pending_nonces(&addresses).await?;
+    let nonces = sender.pending_nonces(&addresses).await?;
     if rolling {
-        let mut schedule = orderbook::RollingBook::new(actors, nonces.clone(), group_size)?;
-        let probes = schedule.clone().next_cycle(true);
+        let probe_book = orderbook::RollingBook::new_scaled(
+            actors.clone(),
+            nonces.clone(),
+            specs.clone(),
+            RollingBookConfig {
+                batch_size: group_size,
+                wire: config.orderbook_wire,
+                cancel_delay: 0,
+                partition_id: 0,
+            },
+        )?;
+        let probes = probe_book.probe_cycle();
         for (index, tx) in probes.iter().enumerate() {
             // eth_call is stateless. The cancel probe must reject every
             // target because the preceding place probe did not commit.
             probe_v2(config, client, tx, group_size, index == 3).await?;
         }
+
+        // Partition makers, takers, and markets disjointly across workers so every
+        // worker has its own uncontended signing queue and monotonic nonces.
+        let max_decoupled = (actors.makers.len() / 4).min(actors.takers.len());
+        let max_legacy = (actors.makers.len() / 3).min(actors.takers.len());
+        let max_partitions = if max_decoupled >= 1 {
+            max_decoupled
+        } else {
+            max_legacy
+        }
+        .max(1);
+        let partitions = worker_count.clamp(1, max_partitions).min(total.max(1));
+        let rpc_batch_group = (config.rpc_batch_size as usize).max(1);
+        let partitions_per_market = partitions.div_ceil(specs.len());
+        let chunk_size = (8_192 / group_size).clamp((rpc_batch_group * 4).max(16), 1_024);
+
+        let mut part_makers: Vec<Vec<Address>> = vec![Vec::new(); partitions];
+        for (i, &maker) in actors.makers.iter().enumerate() {
+            part_makers[i % partitions].push(maker);
+        }
+        let mut part_takers: Vec<Vec<Address>> = vec![Vec::new(); partitions];
+        for (i, &taker) in actors.takers.iter().enumerate() {
+            part_takers[i % partitions].push(taker);
+        }
+        let part_specs: Vec<Vec<MarketSpec>> = if specs.len() >= partitions {
+            let mut assigned = vec![Vec::new(); partitions];
+            for (m, &spec) in specs.iter().enumerate() {
+                assigned[m % partitions].push(spec);
+            }
+            assigned
+        } else if specs.len() == MARKETS.len() && specs.iter().any(|s| s.weight != specs[0].weight)
+        {
+            vec![specs.clone(); partitions]
+        } else {
+            (0..partitions)
+                .map(|p| vec![specs[p % specs.len()]])
+                .collect()
+        };
+
+        let mut cancel_delays = Vec::with_capacity(partitions);
+        let mut pool_futures = Vec::with_capacity(partitions);
         let chain_id = config.chain_id;
-        let mut descriptors = std::iter::repeat_with(move || schedule.next_cycle(false)).flatten();
-        // Bound memory by the number of actions rather than the run duration.
-        let chunk_size = 32_768 / group_size;
-        let pool = SignedPool::rolling(total, chunk_size, move |count| {
-            let chunk = descriptors.by_ref().take(count).collect::<Vec<_>>();
-            sign_chunk(&chunk, &keyring, &mut nonces, gas_price, chain_id)
-        })
-        .await?;
+
+        for p in 0..partitions {
+            let part_total = partition_tx_count(total, partitions, p, rpc_batch_group);
+            if part_total == 0 {
+                continue;
+            }
+            let makers = std::mem::take(&mut part_makers[p]);
+            let takers = std::mem::take(&mut part_takers[p]);
+            let delay = orderbook::recommended_cancel_delay(
+                makers.len(),
+                group_size,
+                specs.len(),
+                partitions_per_market,
+            );
+            orderbook::RollingBook::validate_scaled(group_size, specs.len(), partitions, delay)?;
+            cancel_delays.push(delay);
+
+            let mut part_nonces = HashMap::with_capacity(makers.len() + takers.len());
+            let mut part_keyring = HashMap::with_capacity(makers.len() + takers.len());
+            for addr in makers.iter().chain(&takers) {
+                part_nonces.insert(*addr, nonces[addr]);
+                part_keyring.insert(*addr, keyring[addr].clone());
+            }
+            let part_actors = Actors {
+                general: vec![],
+                makers,
+                takers,
+                recipients: vec![],
+                spenders: vec![],
+            };
+            let book = orderbook::RollingBook::new_scaled(
+                part_actors,
+                part_nonces.clone(),
+                part_specs[p].clone(),
+                RollingBookConfig {
+                    batch_size: group_size,
+                    wire: config.orderbook_wire,
+                    cancel_delay: delay,
+                    partition_id: u16::try_from(p).context("partition id overflow")?,
+                },
+            )?;
+            let mut stream = book.into_stream(part_total);
+            pool_futures.push(SignedPool::rolling_strided(
+                part_total,
+                chunk_size,
+                p as u32,
+                partitions as u32,
+                rpc_batch_group as u32,
+                move |count| {
+                    let chunk = stream.take_chunk(count);
+                    sign_chunk(&chunk, &part_keyring, &mut part_nonces, gas_price, chain_id)
+                },
+            ));
+        }
+
+        let pools = futures::future::try_join_all(pool_futures).await?;
         let cycles = total / 5;
         let tail = total % 5;
+        let market_records: Vec<Value> = specs
+            .iter()
+            .map(|spec| {
+                json!({
+                    "base": format!("{:?}", spec.base),
+                    "quote": format!("{:?}", spec.quote),
+                    "weight": spec.weight,
+                    "pricing_version": spec.pricing_version,
+                    "denominator": spec.denominator,
+                    "id": format!("{:?}", spec.market_id()),
+                })
+            })
+            .collect();
+        let min_delay = cancel_delays.iter().copied().min().unwrap_or(0);
         let record = json!({
             "mix": {
                 "name": "orderbook-batch", "seed": format!("{:#x}", judged_mix::SEED),
-                "senders": {"total": orderbook::SENDERS, "makers": orderbook::MAKERS, "takers": orderbook::SENDERS - orderbook::MAKERS},
-                "markets": judged_mix::spec_summary()["markets"],
+                "senders": {"total": addresses.len(), "makers": actors.makers.len(), "takers": actors.takers.len()},
+                "markets": market_records,
+                "market_count": specs.len(),
+                "wire": config.orderbook_wire.as_str(),
                 "book": judged_mix::spec_summary()["book"],
-                "cancel_target": "nonce-ordered client ID", "maker_policy": "post-only", "taker_policy": "fill-or-kill",
+                "cancel_target": "nonce-ordered client ID",
+                "cancel_delay_cycles": min_delay,
+                "partitions": pools.len(),
+                "rpc_batch_size": config.rpc_batch_size,
+                "maker_policy": "post-only", "taker_policy": "fill-or-kill",
             },
             "group_size": group_size, "actions_per_transaction": group_size, "planned_transactions": total,
             "planned_actions": total * group_size, "signing_chunk_transactions": chunk_size,
@@ -184,10 +350,13 @@ pub(super) async fn prepare(
                 "SpotTake": cycles * group_size,
             },
             "markets_created": created,
-            "seeded": {"cancel_targets_per_market": cancels, "active_per_side_per_market": ACTIVE_DEPTH_PER_SIDE},
+            "seeded": {
+                "cancel_targets_per_market": vec![0usize; specs.len()],
+                "active_per_side_per_market": active_depth,
+            },
             "setup_transactions": sender.sent, "setup_seconds": started.elapsed().as_secs_f64(),
         });
-        return Ok((pool, record));
+        return Ok((pools, record));
     }
 
     let descs = if group_size == 0 {
@@ -199,6 +368,7 @@ pub(super) async fn prepare(
         probe_v2_limits(config, client, &descs, &skeleton, group_size).await?;
     }
     let pool = sign_in_plan_order(&descs, &keyring, &nonces, gas_price, config.chain_id)?;
+    let pools = partition_presigned_by_sender(pool, worker_count.max(1));
 
     let mut planned: HashMap<String, usize> = HashMap::new();
     for d in &descs {
@@ -257,7 +427,31 @@ pub(super) async fn prepare(
             .expect("run record is an object")
             .remove("declared_gas_per_1000");
     }
-    Ok((SignedPool::ready(pool), record))
+    Ok((pools, record))
+}
+
+/// Partition pre-signed transactions across workers by sender so each sender's
+/// transactions remain in strict monotonic nonce order on a single worker while
+/// preserving every transaction's global schedule index.
+pub(super) fn partition_presigned_by_sender(
+    txs: Vec<SignedTxWithMetadata>,
+    worker_count: usize,
+) -> Vec<SignedPool> {
+    let workers = worker_count.max(1);
+    let mut sender_to_worker: HashMap<Address, usize> = HashMap::new();
+    let mut buckets: Vec<Vec<(u32, SignedTxWithMetadata)>> = vec![Vec::new(); workers];
+    for (idx, tx) in txs.into_iter().enumerate() {
+        let next_id = sender_to_worker.len();
+        let w = *sender_to_worker
+            .entry(tx.sender)
+            .or_insert_with(|| next_id % workers);
+        buckets[w].push((idx as u32, tx));
+    }
+    buckets
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .map(SignedPool::ready_indexed)
+        .collect()
 }
 
 async fn probe_v2_limits(
@@ -338,16 +532,27 @@ fn check_v2_result(result: &Value, size: usize, missing_targets: bool) -> Result
     Ok(())
 }
 
-/// Create each pinned market unless it already exists (a reused chain).
-async fn create_markets(
+/// Create each market unless it already exists (a reused chain).
+async fn create_markets_for_specs(
     sender: &mut SetupSender,
     client: &reqwest::Client,
     rpc: &str,
+    specs: &[MarketSpec],
 ) -> Result<Vec<String>> {
     let mut batch = Vec::new();
     let mut created = Vec::new();
-    for (base, quote, _) in MARKETS {
-        let data = spot_book::create_spot_market(base, quote, 1, 1);
+    for spec in specs {
+        let data = if spec.is_pricing_v1() {
+            spot_book::create_spot_market_v1(
+                spec.base,
+                spec.quote,
+                1,
+                spec.denominator,
+                spec.denominator,
+            )
+        } else {
+            spot_book::create_spot_market(spec.base, spec.quote, 1, 1)
+        };
         let probe = rpc_call(
             client,
             rpc,
@@ -358,7 +563,7 @@ async fn create_markets(
         .await;
         match probe {
             Ok(_) => {
-                created.push(format!("{:?}", spot_book::market_id(base, quote)));
+                created.push(format!("{:?}", spec.market_id()));
                 batch.push(call(DEV_GOVERNANCE, spot_book::MARKETS, data, U256::ZERO));
             }
             Err(e) if e.to_string().contains("already exists") => {}
@@ -496,6 +701,41 @@ fn seed_call(owner: Address, order: Bytes) -> Planned {
             method: TransactionType::SpotPlace,
         },
     }
+}
+
+/// Seed active ladders across arbitrary v0 and v1 markets using post-only V2 batches.
+fn seed_rolling_markets(
+    actors: &Actors,
+    specs: &[MarketSpec],
+    active_depth_per_side: usize,
+    group_size: usize,
+) -> Vec<Planned> {
+    let chunk_cap = group_size.clamp(1, 32);
+    let mut batch = Vec::new();
+    let mut owner_idx = 0usize;
+    let mut next_owner = || {
+        let maker = actors.makers[owner_idx % actors.makers.len()];
+        owner_idx += 1;
+        maker
+    };
+    for &spec in specs {
+        let mut entries = Vec::with_capacity(active_depth_per_side * 2);
+        for i in 0..active_depth_per_side as u64 {
+            let level = 1 + i % ACTIVE_LEVELS;
+            entries.push((spec, Side::Buy, MID - level));
+            entries.push((spec, Side::Sell, MID + level));
+        }
+        for chunk in entries.chunks(chunk_cap) {
+            let desc = if chunk.len() == 1 {
+                let (s, side, price) = chunk[0];
+                orderbook::encode_seed_v1_place(s, side, price, next_owner())
+            } else {
+                orderbook::encode_seed_v2_batch(chunk, next_owner())
+            };
+            batch.push(Planned { desc });
+        }
+    }
+    batch
 }
 
 /// Seeded cancel targets per market, from the seed receipts' `OrderPlaced` logs.
