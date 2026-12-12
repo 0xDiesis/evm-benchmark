@@ -1,12 +1,77 @@
 use crate::types::{
     SignedTxWithMetadata, SubmissionErrorSummary, merge_submission_error_summaries,
 };
+use alloy_primitives::Address;
 use anyhow::Result;
 use rand::Rng;
 use reqwest::Client;
 use reqwest::header::CONTENT_TYPE;
 use serde::Deserialize;
+use std::collections::HashSet;
+use std::fmt;
+use std::time::{Instant, SystemTime};
 use tracing::debug;
+
+/// Typed submission failure distinguishing safe endpoint failover from
+/// ambiguous mid-flight transport loss and local measurement deadline expiry.
+#[derive(Debug, Clone)]
+pub enum SubmitError {
+    /// Unambiguous endpoint failure before or at batch admission (connect refusal,
+    /// HTTP 429/503/5xx, malformed/non-array protocol error, forced test error).
+    EndpointFailure(String),
+    /// Transport failure after the request may already have reached the endpoint
+    /// (mid-flight disconnect or response read error).
+    AmbiguousTransport { message: String, count: u32 },
+    /// Local measurement deadline reached before sending or while awaiting response/retry.
+    DeadlineExceeded { in_flight: bool, count: u32 },
+}
+
+impl fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EndpointFailure(msg) => write!(f, "{msg}"),
+            Self::AmbiguousTransport { message, .. } => {
+                write!(f, "ambiguous transport failure: {message}")
+            }
+            Self::DeadlineExceeded {
+                in_flight: true, ..
+            } => {
+                write!(
+                    f,
+                    "measurement deadline exceeded while RPC request was in flight"
+                )
+            }
+            Self::DeadlineExceeded {
+                in_flight: false, ..
+            } => {
+                write!(f, "measurement deadline exceeded before RPC dispatch")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RpcFailureKind {
+    EndpointFailure,
+    AmbiguousTransport,
+    DeadlineExceeded { in_flight: bool },
+}
+
+pub(crate) struct RpcBatchFailure {
+    pub kind: RpcFailureKind,
+    pub error: anyhow::Error,
+    pub txs: Vec<SignedTxWithMetadata>,
+}
+
+fn is_pool_full_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("txpool is full")
+        || lower.contains("txpool full")
+        || lower.contains("transaction pool is full")
+        || lower.contains("pool is full")
+}
 
 #[derive(Deserialize)]
 struct BatchRpcError {
@@ -115,9 +180,18 @@ pub struct SubmissionResult {
     pub hashes: Vec<String>,
     /// Txs that were accepted by the RPC (result != null). Used to record only accepted txs.
     pub accepted_txs: Vec<SignedTxWithMetadata>,
-    /// Txs rejected specifically because the txpool was full (retriable).
-    #[allow(dead_code)]
+    /// Txs rejected specifically because the txpool was full (retriable / explicit accounting).
     pub pool_full_txs: Vec<SignedTxWithMetadata>,
+    /// Distinct senders whose tx was rejected or left unconfirmed in this batch (for nonce integrity).
+    pub failed_senders: Vec<Address>,
+    /// Count of transactions with ambiguous transport outcomes in partial multi-chunk sends.
+    pub ambiguous_errors: u32,
+    /// Count of transactions aborted by the measurement deadline in partial multi-chunk sends.
+    pub deadline_aborted: u32,
+    /// Send timestamp of the final accepted dispatch attempt (accurate across retries/failover).
+    pub dispatched_at: Option<Instant>,
+    /// Wall-clock send timestamp of the final accepted dispatch attempt.
+    pub dispatched_wall: Option<SystemTime>,
     /// Aggregated RPC/client rejection diagnostics.
     pub error_summaries: Vec<SubmissionErrorSummary>,
 }
@@ -184,21 +258,37 @@ impl RpcSubmitter {
     }
 
     pub async fn submit_batch(&self, txs: Vec<SignedTxWithMetadata>) -> Result<SubmissionResult> {
-        self.submit_batch_or_return(txs)
-            .await
-            .map_err(|(err, _)| err)
+        self.submit_batch_with_deadline(txs, None).await
     }
 
-    /// Submit a batch while returning ownership of `txs` on transport/dispatcher errors
-    /// so failover avoids cloning transaction payloads on the happy path.
-    pub(crate) async fn submit_batch_or_return(
+    pub async fn submit_batch_with_deadline(
         &self,
         txs: Vec<SignedTxWithMetadata>,
-    ) -> std::result::Result<SubmissionResult, (anyhow::Error, Vec<SignedTxWithMetadata>)> {
+        deadline: Option<Instant>,
+    ) -> Result<SubmissionResult> {
+        self.submit_batch_or_return_with_deadline(txs, deadline)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Submit a batch while returning ownership of `txs` and failure classification
+    /// so `RpcDispatcher` can record endpoint failures and trigger failover without
+    /// cloning transaction payloads on the happy path.
+    pub(crate) async fn submit_batch_or_return_with_deadline(
+        &self,
+        txs: Vec<SignedTxWithMetadata>,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<SubmissionResult, RpcBatchFailure> {
         // Unit tests use a sentinel scheme to exercise dispatcher-level failover branches
         // without relying on malformed client state or external transport faults.
         if self.rpc_url.scheme() == "testerr" {
-            return Err((anyhow::anyhow!("forced rpc submitter error"), txs));
+            return Err(RpcBatchFailure {
+                kind: RpcFailureKind::EndpointFailure,
+                error: anyhow::Error::new(SubmitError::EndpointFailure(
+                    "forced rpc submitter error".to_string(),
+                )),
+                txs,
+            });
         }
         if txs.is_empty() {
             return Ok(SubmissionResult {
@@ -207,32 +297,21 @@ impl RpcSubmitter {
                 hashes: vec![],
                 accepted_txs: vec![],
                 pool_full_txs: vec![],
+                failed_senders: vec![],
+                ambiguous_errors: 0,
+                deadline_aborted: 0,
+                dispatched_at: None,
+                dispatched_wall: None,
                 error_summaries: vec![],
             });
         }
 
         // Fast path: single chunk fits in one JSON-RPC batch request with zero tx clones.
+        // Exhausted transport, HTTP, and JSON-RPC parse errors propagate as Err so
+        // RpcDispatcher records endpoint failure and triggers failover.
         let chunk_cap = (self.batch_size as usize).max(1);
         if txs.len() <= chunk_cap {
-            let chunk_len = txs.len() as u32;
-            let result = self
-                .submit_batch_jsonrpc_owned(txs)
-                .await
-                .unwrap_or_else(|e| {
-                    debug!(error = %e, chunk_len, "RPC batch error");
-                    SubmissionResult {
-                        submitted: 0,
-                        errors: chunk_len,
-                        hashes: vec![],
-                        accepted_txs: vec![],
-                        pool_full_txs: vec![],
-                        error_summaries: vec![SubmissionErrorSummary::new(
-                            e.to_string(),
-                            chunk_len,
-                        )],
-                    }
-                });
-            return Ok(result);
+            return self.submit_batch_jsonrpc_owned(txs, deadline).await;
         }
 
         // Send all sub-batches concurrently to saturate the RPC endpoint.
@@ -257,49 +336,153 @@ impl RpcSubmitter {
                 let batch_size = self.batch_size;
                 let self_retry = self.retry_profile;
                 async move {
-                    let chunk_len = chunk.len() as u32;
                     let sub = RpcSubmitter {
                         rpc_url: url,
                         batch_size,
                         client: submitter,
                         retry_profile: self_retry,
                     };
-                    sub.submit_batch_jsonrpc_owned(chunk)
-                        .await
-                        .unwrap_or_else(|e| {
-                            debug!(error = %e, chunk_len, "RPC batch error");
-                            SubmissionResult {
-                                submitted: 0,
-                                errors: chunk_len,
-                                hashes: vec![],
-                                accepted_txs: vec![],
-                                pool_full_txs: vec![],
-                                error_summaries: vec![SubmissionErrorSummary::new(
-                                    e.to_string(),
-                                    chunk_len,
-                                )],
-                            }
-                        })
+                    sub.submit_batch_jsonrpc_owned(chunk, deadline).await
                 }
             })
             .collect();
 
         let results = join_all(futures).await;
 
+        let any_ok = results.iter().any(Result::is_ok);
+        if !any_ok {
+            let mut combined_txs = Vec::new();
+            let mut worst_kind = RpcFailureKind::EndpointFailure;
+            let mut first_err: Option<anyhow::Error> = None;
+            for res in results {
+                if let Err(failure) = res {
+                    combined_txs.extend(failure.txs);
+                    match (worst_kind, failure.kind) {
+                        (_, RpcFailureKind::AmbiguousTransport) => {
+                            worst_kind = RpcFailureKind::AmbiguousTransport;
+                        }
+                        (
+                            RpcFailureKind::EndpointFailure,
+                            RpcFailureKind::DeadlineExceeded { in_flight },
+                        ) => {
+                            worst_kind = RpcFailureKind::DeadlineExceeded { in_flight };
+                        }
+                        (
+                            RpcFailureKind::DeadlineExceeded { in_flight: false },
+                            RpcFailureKind::DeadlineExceeded { in_flight: true },
+                        ) => {
+                            worst_kind = RpcFailureKind::DeadlineExceeded { in_flight: true };
+                        }
+                        _ => {}
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(failure.error);
+                    }
+                }
+            }
+            let total_count = combined_txs.len() as u32;
+            let error = match worst_kind {
+                RpcFailureKind::EndpointFailure => first_err.unwrap_or_else(|| {
+                    anyhow::Error::new(SubmitError::EndpointFailure(
+                        "RPC batch submission failed".to_string(),
+                    ))
+                }),
+                RpcFailureKind::AmbiguousTransport => {
+                    let msg = first_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "transport failure".to_string());
+                    anyhow::Error::new(SubmitError::AmbiguousTransport {
+                        message: msg,
+                        count: total_count,
+                    })
+                }
+                RpcFailureKind::DeadlineExceeded { in_flight } => {
+                    anyhow::Error::new(SubmitError::DeadlineExceeded {
+                        in_flight,
+                        count: total_count,
+                    })
+                }
+            };
+            return Err(RpcBatchFailure {
+                kind: worst_kind,
+                error,
+                txs: combined_txs,
+            });
+        }
+
         let mut submitted = 0u32;
         let mut errors = 0u32;
+        let mut ambiguous_errors = 0u32;
+        let mut deadline_aborted = 0u32;
         let mut hashes = vec![];
         let mut accepted_txs = vec![];
         let mut pool_full_txs = vec![];
+        let mut failed_senders = HashSet::new();
         let mut error_summaries = vec![];
+        let mut dispatched_at: Option<Instant> = None;
+        let mut dispatched_wall: Option<SystemTime> = None;
 
-        for r in results {
-            submitted += r.submitted;
-            errors += r.errors;
-            hashes.extend(r.hashes);
-            accepted_txs.extend(r.accepted_txs);
-            pool_full_txs.extend(r.pool_full_txs);
-            error_summaries.extend(r.error_summaries);
+        for res in results {
+            match res {
+                Ok(r) => {
+                    submitted += r.submitted;
+                    errors += r.errors;
+                    ambiguous_errors += r.ambiguous_errors;
+                    deadline_aborted += r.deadline_aborted;
+                    hashes.extend(r.hashes);
+                    accepted_txs.extend(r.accepted_txs);
+                    pool_full_txs.extend(r.pool_full_txs);
+                    failed_senders.extend(r.failed_senders);
+                    error_summaries.extend(r.error_summaries);
+                    if let Some(ts) = r.dispatched_at {
+                        dispatched_at = Some(match dispatched_at {
+                            Some(prev) => prev.max(ts),
+                            None => ts,
+                        });
+                    }
+                    if let Some(w) = r.dispatched_wall {
+                        dispatched_wall = Some(match dispatched_wall {
+                            Some(prev) => prev.max(w),
+                            None => w,
+                        });
+                    }
+                }
+                Err(failure) => {
+                    let count = failure.txs.len() as u32;
+                    debug!(error = %failure.error, count, "RPC sub-batch error");
+                    for tx in &failure.txs {
+                        failed_senders.insert(tx.sender);
+                    }
+                    match failure.kind {
+                        RpcFailureKind::EndpointFailure => {
+                            errors += count;
+                            error_summaries.push(SubmissionErrorSummary::new(
+                                failure.error.to_string(),
+                                count,
+                            ));
+                        }
+                        RpcFailureKind::AmbiguousTransport => {
+                            errors += count;
+                            ambiguous_errors += count;
+                            error_summaries.push(SubmissionErrorSummary::new(
+                                failure.error.to_string(),
+                                count,
+                            ));
+                        }
+                        RpcFailureKind::DeadlineExceeded { in_flight } => {
+                            deadline_aborted += count;
+                            if in_flight {
+                                errors += count;
+                                ambiguous_errors += count;
+                                error_summaries.push(SubmissionErrorSummary::new(
+                                    failure.error.to_string(),
+                                    count,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Ok(SubmissionResult {
@@ -308,6 +491,11 @@ impl RpcSubmitter {
             hashes,
             accepted_txs,
             pool_full_txs,
+            failed_senders: failed_senders.into_iter().collect(),
+            ambiguous_errors,
+            deadline_aborted,
+            dispatched_at,
+            dispatched_wall,
             error_summaries: merge_submission_error_summaries(error_summaries),
         })
     }
@@ -325,74 +513,215 @@ impl RpcSubmitter {
     async fn submit_batch_jsonrpc_owned(
         &self,
         txs: Vec<SignedTxWithMetadata>,
-    ) -> Result<SubmissionResult> {
+        deadline: Option<Instant>,
+    ) -> std::result::Result<SubmissionResult, RpcBatchFailure> {
         let tx_count = txs.len();
         let body_bytes = encode_batch_jsonrpc_body(&txs);
 
         let retry = self.retry_profile;
-        let mut last_err: Option<anyhow::Error> = None;
-        let mut resp_opt = None;
+        let mut last_err: Option<String> = None;
+        let mut resp_opt: Option<(reqwest::Response, Instant, SystemTime)> = None;
 
         for attempt in 1..=retry.max_attempts {
-            match self
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(RpcBatchFailure {
+                    kind: RpcFailureKind::DeadlineExceeded { in_flight: false },
+                    error: anyhow::Error::new(SubmitError::DeadlineExceeded {
+                        in_flight: false,
+                        count: tx_count as u32,
+                    }),
+                    txs,
+                });
+            }
+
+            let attempt_start = Instant::now();
+            let attempt_wall = SystemTime::now();
+            let send_fut = self
                 .client
                 .post(self.rpc_url.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(body_bytes.clone())
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    // Retry overloaded/upstream-unavailable responses.
-                    if (resp.status().as_u16() == 429 || resp.status().as_u16() == 503)
-                        && attempt < retry.max_attempts
-                    {
-                        tokio::time::sleep(retry.delay_for_attempt(attempt)).await;
-                        continue;
+                .send();
+
+            let send_result = if let Some(d) = deadline {
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(d), send_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(RpcBatchFailure {
+                            kind: RpcFailureKind::DeadlineExceeded { in_flight: true },
+                            error: anyhow::Error::new(SubmitError::DeadlineExceeded {
+                                in_flight: true,
+                                count: tx_count as u32,
+                            }),
+                            txs,
+                        });
                     }
-                    resp_opt = Some(resp);
+                }
+            } else {
+                send_fut.await
+            };
+
+            match send_result {
+                Ok(resp) => {
+                    let status = resp.status();
+                    // Retry overloaded/upstream-unavailable responses only before the deadline.
+                    if status.as_u16() == 429 || status.as_u16() == 503 {
+                        let msg = format!("HTTP {} from RPC endpoint", status);
+                        if attempt < retry.max_attempts {
+                            let delay = retry.delay_for_attempt(attempt);
+                            if deadline.is_some_and(|d| Instant::now() + delay >= d) {
+                                return Err(RpcBatchFailure {
+                                    kind: RpcFailureKind::DeadlineExceeded { in_flight: false },
+                                    error: anyhow::Error::new(SubmitError::DeadlineExceeded {
+                                        in_flight: false,
+                                        count: tx_count as u32,
+                                    }),
+                                    txs,
+                                });
+                            }
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            last_err = Some(msg);
+                            continue;
+                        }
+                        return Err(RpcBatchFailure {
+                            kind: RpcFailureKind::EndpointFailure,
+                            error: anyhow::Error::new(SubmitError::EndpointFailure(msg)),
+                            txs,
+                        });
+                    }
+                    if !status.is_success() {
+                        return Err(RpcBatchFailure {
+                            kind: RpcFailureKind::EndpointFailure,
+                            error: anyhow::Error::new(SubmitError::EndpointFailure(format!(
+                                "HTTP {} from RPC endpoint",
+                                status
+                            ))),
+                            txs,
+                        });
+                    }
+                    resp_opt = Some((resp, attempt_start, attempt_wall));
                     break;
                 }
                 Err(e) => {
-                    last_err = Some(anyhow::anyhow!("HTTP request failed: {}", e));
-                    if attempt < retry.max_attempts {
-                        tokio::time::sleep(retry.delay_for_attempt(attempt)).await;
+                    if e.is_connect() {
+                        let msg = format!("HTTP request failed: {}", e);
+                        last_err = Some(msg);
+                        if attempt < retry.max_attempts {
+                            let delay = retry.delay_for_attempt(attempt);
+                            if deadline.is_some_and(|d| Instant::now() + delay >= d) {
+                                return Err(RpcBatchFailure {
+                                    kind: RpcFailureKind::DeadlineExceeded { in_flight: false },
+                                    error: anyhow::Error::new(SubmitError::DeadlineExceeded {
+                                        in_flight: false,
+                                        count: tx_count as u32,
+                                    }),
+                                    txs,
+                                });
+                            }
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                    } else {
+                        // A non-connect transport error may occur after the server already
+                        // received and admitted transactions; surface as ambiguous rather
+                        // than silently retrying or disguising as clean failure.
+                        return Err(RpcBatchFailure {
+                            kind: RpcFailureKind::AmbiguousTransport,
+                            error: anyhow::Error::new(SubmitError::AmbiguousTransport {
+                                message: format!("HTTP request failed mid-flight: {}", e),
+                                count: tx_count as u32,
+                            }),
+                            txs,
+                        });
                     }
                 }
             }
         }
 
-        let resp = if let Some(resp) = resp_opt {
-            resp
-        } else {
-            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HTTP request failed")));
+        let Some((resp, attempt_start, attempt_wall)) = resp_opt else {
+            return Err(RpcBatchFailure {
+                kind: RpcFailureKind::EndpointFailure,
+                error: anyhow::Error::new(SubmitError::EndpointFailure(
+                    last_err.unwrap_or_else(|| "HTTP request failed".to_string()),
+                )),
+                txs,
+            });
         };
 
-        let raw_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to parse batch response: {}", e))?;
+        let raw_bytes_res = if let Some(d) = deadline {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(d), resp.bytes()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(RpcBatchFailure {
+                        kind: RpcFailureKind::DeadlineExceeded { in_flight: true },
+                        error: anyhow::Error::new(SubmitError::DeadlineExceeded {
+                            in_flight: true,
+                            count: tx_count as u32,
+                        }),
+                        txs,
+                    });
+                }
+            }
+        } else {
+            resp.bytes().await
+        };
+
+        let raw_bytes = match raw_bytes_res {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Err(RpcBatchFailure {
+                    kind: RpcFailureKind::AmbiguousTransport,
+                    error: anyhow::Error::new(SubmitError::AmbiguousTransport {
+                        message: format!("Failed to read batch response: {}", e),
+                        count: tx_count as u32,
+                    }),
+                    txs,
+                });
+            }
+        };
+
         let trimmed = raw_bytes
             .iter()
             .position(|b| !b.is_ascii_whitespace())
             .map(|pos| &raw_bytes[pos..])
             .unwrap_or(&raw_bytes);
         if !trimmed.starts_with(b"[") {
-            let _: serde_json::Value = serde_json::from_slice(&raw_bytes)
-                .map_err(|e| anyhow::anyhow!("Failed to parse batch response: {}", e))?;
-            anyhow::bail!("Expected JSON array response from batch RPC");
+            let err_msg = match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+                Ok(_) => "Expected JSON array response from batch RPC".to_string(),
+                Err(e) => format!("Failed to parse batch response: {}", e),
+            };
+            return Err(RpcBatchFailure {
+                kind: RpcFailureKind::EndpointFailure,
+                error: anyhow::Error::new(SubmitError::EndpointFailure(err_msg)),
+                txs,
+            });
         }
-        let responses: Vec<BatchRpcResponseItem> = serde_json::from_slice(&raw_bytes)
-            .map_err(|e| anyhow::anyhow!("Failed to parse batch response: {}", e))?;
+        let responses: Vec<BatchRpcResponseItem> = match serde_json::from_slice(&raw_bytes) {
+            Ok(items) => items,
+            Err(e) => {
+                return Err(RpcBatchFailure {
+                    kind: RpcFailureKind::EndpointFailure,
+                    error: anyhow::Error::new(SubmitError::EndpointFailure(format!(
+                        "Failed to parse batch response: {}",
+                        e
+                    ))),
+                    txs,
+                });
+            }
+        };
 
         let mut hashes = Vec::with_capacity(tx_count);
         let mut accepted_txs = Vec::with_capacity(tx_count);
         let mut pool_full_txs = Vec::new();
+        let mut failed_senders = HashSet::new();
         let mut outcomes: Vec<Option<Result<String, (String, bool)>>> = vec![None; tx_count];
         let mut error_summaries = Vec::new();
 
         // Collect unique error messages for diagnostics (cap at 3 distinct messages)
-        let mut seen_errors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_errors: HashSet<String> = HashSet::new();
 
         for item in responses {
             let tx_idx = item.id.and_then(|v| v.as_u64()).map(|v| v as usize);
@@ -422,7 +751,7 @@ impl RpcSubmitter {
                 if seen_errors.len() < 3 && seen_errors.insert(err_msg.clone()) {
                     debug!(tx_idx = idx, error = %err_msg, "RPC tx rejected");
                 }
-                let is_pool_full = err_msg.contains("txpool is full");
+                let is_pool_full = is_pool_full_message(&err_msg);
                 error_summaries.push(SubmissionErrorSummary::new(err_msg.clone(), 1));
                 outcomes[idx] = Some(Err((err_msg, is_pool_full)));
             }
@@ -439,12 +768,14 @@ impl RpcSubmitter {
                 }
                 Some(Err((_, is_pool_full))) => {
                     errors += 1;
+                    failed_senders.insert(tx.sender);
                     if is_pool_full {
                         pool_full_txs.push(tx);
                     }
                 }
                 None => {
                     errors += 1;
+                    failed_senders.insert(tx.sender);
                     error_summaries
                         .push(SubmissionErrorSummary::new("missing JSON-RPC response", 1));
                 }
@@ -457,6 +788,11 @@ impl RpcSubmitter {
             hashes,
             accepted_txs,
             pool_full_txs,
+            failed_senders: failed_senders.into_iter().collect(),
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
+            dispatched_at: Some(attempt_start),
+            dispatched_wall: Some(attempt_wall),
             error_summaries: merge_submission_error_summaries(error_summaries),
         })
     }
@@ -718,6 +1054,11 @@ mod tests {
             hashes: vec![],
             accepted_txs: vec![],
             pool_full_txs: vec![],
+            failed_senders: vec![],
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
+            dispatched_at: None,
+            dispatched_wall: None,
             error_summaries: vec![],
         };
         assert_eq!(result.submitted, 0);
@@ -959,9 +1300,8 @@ mod tests {
         );
     }
 
-    /// When the RPC returns a non-array body, `submit_batch_jsonrpc` should
-    /// return an error, which `submit_batch` catches and converts into an
-    /// all-errors result.
+    /// When the RPC returns a non-array body, `submit_batch` must propagate Err
+    /// so `RpcDispatcher` records endpoint failure and triggers failover.
     #[tokio::test]
     async fn test_submit_batch_non_array_response() {
         let mock_server = MockServer::start().await;
@@ -979,16 +1319,18 @@ mod tests {
         let submitter = RpcSubmitter::new(&url, 100).expect("failed to create submitter");
 
         let txs = vec![make_test_tx(0), make_test_tx(1)];
-        let result = submitter
+        let err = submitter
             .submit_batch(txs)
             .await
-            .expect("submit_batch should not propagate inner errors");
-
-        // The inner submit_batch_jsonrpc fails (non-array response),
-        // so the fallback sets errors = chunk.len().
-        assert_eq!(result.submitted, 0);
-        assert_eq!(result.errors, 2);
-        assert!(result.hashes.is_empty());
+            .err()
+            .expect("submit_batch must propagate non-array protocol error");
+        assert!(
+            matches!(
+                err.downcast_ref::<SubmitError>(),
+                Some(SubmitError::EndpointFailure(_))
+            ),
+            "expected EndpointFailure, got {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1012,6 +1354,7 @@ mod tests {
         assert_eq!(result.submitted, 1);
         assert_eq!(result.errors, 0);
         assert_eq!(result.hashes, vec!["0xaaaa"]);
+        assert!(result.dispatched_at.is_some());
 
         server_task
             .await
@@ -1019,7 +1362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_submit_batch_request_failure_returns_chunk_errors() {
+    async fn test_submit_batch_request_failure_propagates_endpoint_error() {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("failed to reserve unused tcp port");
@@ -1032,15 +1375,57 @@ mod tests {
         let submitter = RpcSubmitter::with_retry_profile(&url, 100, "light")
             .expect("failed to create submitter");
 
-        let result = submitter
+        let err = submitter
             .submit_batch(vec![make_test_tx(0), make_test_tx(1)])
             .await
-            .expect("outer submit_batch should convert request failures into errors");
+            .err()
+            .expect("submit_batch must propagate connect failure for failover");
+        assert!(
+            matches!(
+                err.downcast_ref::<SubmitError>(),
+                Some(SubmitError::EndpointFailure(_))
+            ),
+            "expected EndpointFailure, got {err:?}"
+        );
+    }
 
-        assert_eq!(result.submitted, 0);
-        assert_eq!(result.errors, 2);
-        assert!(result.hashes.is_empty());
-        assert!(result.accepted_txs.is_empty());
+    #[tokio::test]
+    async fn test_submit_batch_respects_deadline_during_retry_backoff() {
+        // Attempt 1 gets 503 (0ms backoff -> attempt 2), attempt 2 gets 503 (aggressive backoff
+        // >= 30ms), which exceeds the 15ms remaining deadline so attempt 3 is NEVER sent.
+        let (url, server_task) = start_raw_http_server(vec![
+            (
+                503,
+                r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"busy"}}"#,
+            ),
+            (
+                503,
+                r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"busy"}}"#,
+            ),
+        ])
+        .await;
+        let submitter = RpcSubmitter::with_retry_profile(&url, 100, "aggressive")
+            .expect("failed to create submitter");
+        let deadline = Instant::now() + std::time::Duration::from_millis(15);
+
+        let err = submitter
+            .submit_batch_with_deadline(vec![make_test_tx(0)], Some(deadline))
+            .await
+            .err()
+            .expect("must stop before sending a retry past deadline");
+        assert!(
+            matches!(
+                err.downcast_ref::<SubmitError>(),
+                Some(SubmitError::DeadlineExceeded {
+                    in_flight: false,
+                    count: 1
+                })
+            ),
+            "expected pre-retry DeadlineExceeded, got {err:?}"
+        );
+        server_task
+            .await
+            .expect("server must receive exactly two requests and no post-deadline retry");
     }
 
     #[tokio::test]

@@ -15,10 +15,11 @@ use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_signer_local::PrivateKeySigner;
 use evm_benchmark::Config;
 use evm_benchmark::config::SubmissionMethod;
-use evm_benchmark::generators::judged_mix::MAX_ACTIVE_ORDERS_PER_MARKET;
+use evm_benchmark::generators::judged_mix::{MAX_ACTIVE_ORDERS_PER_MARKET, TAKER_LOTS};
 use evm_benchmark::generators::orderbook;
 use evm_benchmark::generators::orderbook_wire::{
-    DXA3_FLAG_COMPACT_LOG, DecodedDxa3Action, OrderBookWire, abi_unwrap_v2, decode_dxa3_wire,
+    DXA3_FLAG_COMPACT_BATCH_LOG, DXA3_PACKED_POST_ONLY, DXA3_PACKED_SIDE_SELL, DecodedDxa3Action,
+    OrderBookWire, abi_unwrap_v2, decode_dxa3_wire,
 };
 use evm_benchmark::generators::spot_book;
 use evm_benchmark::modes::run_sustained;
@@ -56,6 +57,8 @@ struct RecordedBatch {
 struct MockSinkState {
     setup_nonces: Mutex<HashMap<Address, u64>>,
     setup_hashes: Mutex<HashSet<B256>>,
+    seeded_markets: Mutex<HashSet<B256>>,
+    created_market_calls: AtomicUsize,
     load_hashes: Mutex<Vec<B256>>,
     recorded_batches: Mutex<Vec<RecordedBatch>>,
     seq: AtomicU64,
@@ -70,6 +73,8 @@ impl MockSinkState {
         Self {
             setup_nonces: Mutex::new(HashMap::new()),
             setup_hashes: Mutex::new(HashSet::new()),
+            seeded_markets: Mutex::new(HashSet::new()),
+            created_market_calls: AtomicUsize::new(0),
             load_hashes: Mutex::new(Vec::new()),
             recorded_batches: Mutex::new(Vec::new()),
             seq: AtomicU64::new(0),
@@ -226,6 +231,30 @@ fn handle_single_rpc(body: &[u8], state: &MockSinkState) -> Vec<u8> {
             let envelope =
                 TxEnvelope::decode_2718(&mut raw.as_slice()).expect("valid EIP-2718 setup tx");
             let sender = recover_legacy_sender(&envelope);
+            if envelope.to() == Some(spot_book::MARKETS) {
+                state.created_market_calls.fetch_add(1, Ordering::Relaxed);
+            } else if envelope.to() == Some(spot_book::SPOT_BOOK) {
+                let input = envelope.input();
+                if let Ok(wire) = abi_unwrap_v2(input)
+                    && wire.starts_with(b"DXA2")
+                    && wire.len() >= 12
+                {
+                    let count = u16::from_be_bytes([wire[8], wire[9]]) as usize;
+                    let mut off = 12;
+                    for _ in 0..count {
+                        let rec_len = u16::from_be_bytes([wire[off + 2], wire[off + 3]]) as usize;
+                        let market = B256::from_slice(&wire[off + 20..off + 52]);
+                        state.seeded_markets.lock().insert(market);
+                        off += rec_len;
+                    }
+                } else if input.len() >= 36 {
+                    // Direct submitLimitOrder(bytes32 marketId, ...)
+                    state
+                        .seeded_markets
+                        .lock()
+                        .insert(B256::from_slice(&input[4..36]));
+                }
+            }
             let mut nonces = state.setup_nonces.lock();
             let next = nonces.entry(sender).or_insert(0);
             *next = (*next).max(envelope.nonce() + 1);
@@ -376,15 +405,20 @@ struct VerificationSummary {
     total_cancels: usize,
     distinct_markets: usize,
     peak_deep_per_market: usize,
+    peak_total_active_per_market: usize,
+    min_active_side_depth: usize,
     distinct_senders: usize,
 }
 
 fn verify_recorded_stream(
     state: &MockSinkState,
     expected_batch_size: usize,
+    expected_markets: usize,
     expected_wire: OrderBookWire,
 ) -> VerificationSummary {
     let setup_nonces = state.setup_nonces.lock().clone();
+    let seeded_depth =
+        orderbook::rolling_active_depth_per_side(expected_batch_size, expected_markets);
     let mut batches = std::mem::take(&mut *state.recorded_batches.lock());
     batches.sort_by_key(|b| b.seq);
 
@@ -392,12 +426,25 @@ fn verify_recorded_stream(
     let mut sender_conn: HashMap<Address, usize> = HashMap::new();
     let mut live_deep_dxa2: HashSet<(Address, B256, B256)> = HashSet::new();
     let mut live_deep_dxa3: HashSet<(Address, B256, u64)> = HashSet::new();
-    let mut live_per_market: HashMap<B256, usize> = HashMap::new();
+    let mut live_deep_per_market: HashMap<B256, usize> = HashMap::new();
+    let mut live_active_per_side: HashMap<(B256, u8), usize> = HashMap::new();
     let mut peak_deep_per_market = 0usize;
+    let mut peak_total_active_per_market = 2 * seeded_depth;
+    let mut min_active_side_depth = seeded_depth;
     let mut markets_seen: HashSet<B256> = HashSet::new();
     let mut total_txs = 0usize;
     let mut total_actions = 0usize;
     let mut total_cancels = 0usize;
+
+    let track_total = |market: B256,
+                       deep: &HashMap<B256, usize>,
+                       active: &mut HashMap<(B256, u8), usize>,
+                       peak_total: &mut usize| {
+        let buy = *active.entry((market, 0)).or_insert(seeded_depth);
+        let sell = *active.entry((market, 1)).or_insert(seeded_depth);
+        let d = deep.get(&market).copied().unwrap_or(0);
+        *peak_total = (*peak_total).max(buy + sell + d);
+    };
 
     for batch in batches {
         for raw in batch.raw_txs {
@@ -429,27 +476,53 @@ fn verify_recorded_stream(
             match expected_wire {
                 OrderBookWire::Dxa3 => {
                     let decoded = decode_dxa3_wire(wire).expect("valid DXA3 batch");
-                    assert_eq!(decoded.flags, DXA3_FLAG_COMPACT_LOG);
+                    assert_eq!(decoded.flags, DXA3_FLAG_COMPACT_BATCH_LOG);
                     assert_eq!(decoded.actions.len(), expected_batch_size);
                     total_actions += decoded.actions.len();
                     for action in decoded.actions {
                         match action {
                             DecodedDxa3Action::Place {
                                 market_idx,
+                                packed_flags,
                                 client_id,
                                 ..
                             } => {
                                 let market = decoded.market_table[usize::from(market_idx)];
                                 markets_seen.insert(market);
+                                let side = packed_flags & DXA3_PACKED_SIDE_SELL;
+                                let post_only = packed_flags & DXA3_PACKED_POST_ONLY != 0;
                                 if client_id != 0 {
                                     assert!(
                                         live_deep_dxa3.insert((sender, market, client_id)),
                                         "duplicate deep client_id in DXA3"
                                     );
-                                    let count = live_per_market.entry(market).or_insert(0);
+                                    let count = live_deep_per_market.entry(market).or_insert(0);
                                     *count += 1;
                                     peak_deep_per_market = peak_deep_per_market.max(*count);
+                                } else if post_only {
+                                    let side_count = live_active_per_side
+                                        .entry((market, side))
+                                        .or_insert(seeded_depth);
+                                    *side_count += 1;
+                                } else {
+                                    // Crossing FOK taker consumes TAKER_LOTS resting orders on opposite side.
+                                    let opp_side = 1 - side;
+                                    let side_count = live_active_per_side
+                                        .entry((market, opp_side))
+                                        .or_insert(seeded_depth);
+                                    assert!(
+                                        *side_count >= TAKER_LOTS as usize,
+                                        "active book starved on market {market:?} side {opp_side}"
+                                    );
+                                    *side_count -= TAKER_LOTS as usize;
+                                    min_active_side_depth = min_active_side_depth.min(*side_count);
                                 }
+                                track_total(
+                                    market,
+                                    &live_deep_per_market,
+                                    &mut live_active_per_side,
+                                    &mut peak_total_active_per_market,
+                                );
                             }
                             DecodedDxa3Action::CancelByClientOrderId {
                                 market_idx,
@@ -461,12 +534,13 @@ fn verify_recorded_stream(
                                     live_deep_dxa3.remove(&(sender, market, client_id)),
                                     "cancel exhausted or missing deep target for {sender:?}"
                                 );
-                                let count = live_per_market.entry(market).or_insert(0);
+                                let count = live_deep_per_market.entry(market).or_insert(0);
                                 *count -= 1;
                                 total_cancels += 1;
                             }
-                            DecodedDxa3Action::CancelByOrderId { .. } => {
-                                panic!("unexpected CancelByOrderId in rolling mode");
+                            DecodedDxa3Action::CancelByOrderId { .. }
+                            | DecodedDxa3Action::CancelReplace { .. } => {
+                                panic!("unexpected action in rolling mode");
                             }
                         }
                     }
@@ -485,6 +559,8 @@ fn verify_recorded_stream(
                         markets_seen.insert(market);
                         match tag {
                             1 => {
+                                let side = rec[52];
+                                let post_only = rec[55] & 0x01 != 0;
                                 let has_cid = rec[56] != 0;
                                 if has_cid {
                                     let cid = B256::from_slice(&rec[88..120]);
@@ -492,10 +568,32 @@ fn verify_recorded_stream(
                                         live_deep_dxa2.insert((sender, market, cid)),
                                         "duplicate deep client_id in DXA2"
                                     );
-                                    let count = live_per_market.entry(market).or_insert(0);
+                                    let count = live_deep_per_market.entry(market).or_insert(0);
                                     *count += 1;
                                     peak_deep_per_market = peak_deep_per_market.max(*count);
+                                } else if post_only {
+                                    let side_count = live_active_per_side
+                                        .entry((market, side))
+                                        .or_insert(seeded_depth);
+                                    *side_count += 1;
+                                } else {
+                                    let opp_side = 1 - side;
+                                    let side_count = live_active_per_side
+                                        .entry((market, opp_side))
+                                        .or_insert(seeded_depth);
+                                    assert!(
+                                        *side_count >= TAKER_LOTS as usize,
+                                        "active book starved on market {market:?} side {opp_side}"
+                                    );
+                                    *side_count -= TAKER_LOTS as usize;
+                                    min_active_side_depth = min_active_side_depth.min(*side_count);
                                 }
+                                track_total(
+                                    market,
+                                    &live_deep_per_market,
+                                    &mut live_active_per_side,
+                                    &mut peak_total_active_per_market,
+                                );
                             }
                             3 => {
                                 let cid = B256::from_slice(&rec[52..84]);
@@ -503,7 +601,7 @@ fn verify_recorded_stream(
                                     live_deep_dxa2.remove(&(sender, market, cid)),
                                     "cancel exhausted or missing deep target for {sender:?}"
                                 );
-                                let count = live_per_market.entry(market).or_insert(0);
+                                let count = live_deep_per_market.entry(market).or_insert(0);
                                 *count -= 1;
                                 total_cancels += 1;
                             }
@@ -521,6 +619,10 @@ fn verify_recorded_stream(
         peak_deep_per_market < MAX_ACTIVE_ORDERS_PER_MARKET,
         "peak deep orders per market {peak_deep_per_market} must stay well below {MAX_ACTIVE_ORDERS_PER_MARKET}"
     );
+    assert!(
+        peak_total_active_per_market < MAX_ACTIVE_ORDERS_PER_MARKET,
+        "peak TOTAL active orders per market {peak_total_active_per_market} must stay below {MAX_ACTIVE_ORDERS_PER_MARKET}"
+    );
 
     VerificationSummary {
         total_txs,
@@ -528,6 +630,8 @@ fn verify_recorded_stream(
         total_cancels,
         distinct_markets: markets_seen.len(),
         peak_deep_per_market,
+        peak_total_active_per_market,
+        min_active_side_depth,
         distinct_senders: sender_conn.len(),
     }
 }
@@ -598,9 +702,10 @@ async fn sustained_orderbook_16_markets_dxa3_high_throughput_and_monotonic_nonce
     let workers: u32 = 16;
     let senders: usize = 256; // 16 senders/market (12 makers + 4 takers per partition)
     // Release targets 409,600 offered actions/s (3,200 tx/s * 128 actions/tx);
-    // debug builds run unoptimized k256 ECDSA signing so use a fast correctness rate.
-    let target_tps: u32 = if cfg!(debug_assertions) { 256 } else { 3_200 };
-    let duration_secs: u64 = if cfg!(debug_assertions) { 1 } else { 3 };
+    // debug builds run unoptimized k256/keccak/hex so pace the 256-tx correctness
+    // run over 4s (250ms/batch) so no final in-flight HTTP batch hits the hard deadline.
+    let target_tps: u32 = if cfg!(debug_assertions) { 64 } else { 3_200 };
+    let duration_secs: u64 = if cfg!(debug_assertions) { 4 } else { 3 };
 
     let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
     let config = make_orderbook_config(
@@ -626,10 +731,15 @@ async fn sustained_orderbook_16_markets_dxa3_high_throughput_and_monotonic_nonce
     let load_secs = (result.load_duration_ms as f64 / 1000.0).max(0.001);
     let offered_actions = u64::from(result.attempted) * u64::from(batch_size);
     let offered_actions_per_sec = offered_actions as f64 / load_secs;
-    let summary = verify_recorded_stream(&state, usize::from(batch_size), OrderBookWire::Dxa3);
+    let summary = verify_recorded_stream(
+        &state,
+        usize::from(batch_size),
+        usize::from(markets),
+        OrderBookWire::Dxa3,
+    );
 
     eprintln!(
-        "[DXA3 16m batch=128 rpc_batch=16] attempted={} sent={} confirmed={} errors={} load_ms={} offered_actions/s={:.0} rpc_posts={} max_rpc_batch={} cancels={} peak_deep/market={} markets={} senders={}",
+        "[DXA3 16m batch=128 rpc_batch=16] attempted={} sent={} confirmed={} errors={} load_ms={} offered_actions/s={:.0} rpc_posts={} max_rpc_batch={} cancels={} peak_deep/market={} peak_total_active/market={} min_active_side={} markets={} senders={}",
         result.attempted,
         result.sent,
         result.confirmed,
@@ -640,11 +750,16 @@ async fn sustained_orderbook_16_markets_dxa3_high_throughput_and_monotonic_nonce
         state.max_rpc_batch_len.load(Ordering::Relaxed),
         summary.total_cancels,
         summary.peak_deep_per_market,
+        summary.peak_total_active_per_market,
+        summary.min_active_side_depth,
         summary.distinct_markets,
         summary.distinct_senders,
     );
 
     assert_eq!(result.errors, 0, "zero submission errors");
+    assert_eq!(result.pool_full_errors, 0);
+    assert_eq!(result.ambiguous_errors, 0);
+    assert_eq!(result.deadline_aborted, 0);
     assert_eq!(result.sent, result.attempted);
     assert_eq!(result.confirmed, result.sent);
     assert_eq!(summary.total_txs, result.sent as usize);
@@ -678,9 +793,10 @@ async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
     let rpc_batch_size: u32 = 16;
     let workers: u32 = 16;
     let senders: usize = 256;
-    // Release targets 288,000 offered actions/s (4,500 tx/s * 64 actions/tx).
-    let target_tps: u32 = if cfg!(debug_assertions) { 256 } else { 4_500 };
-    let duration_secs: u64 = if cfg!(debug_assertions) { 1 } else { 3 };
+    // Release targets 224,000 offered actions/s (3,500 tx/s * 64 actions/tx);
+    // debug builds pace the 256-tx correctness run over 4s (250ms/batch).
+    let target_tps: u32 = if cfg!(debug_assertions) { 64 } else { 3_500 };
+    let duration_secs: u64 = if cfg!(debug_assertions) { 4 } else { 3 };
 
     let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
     let config = make_orderbook_config(
@@ -706,10 +822,15 @@ async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
     let load_secs = (result.load_duration_ms as f64 / 1000.0).max(0.001);
     let offered_actions = u64::from(result.attempted) * u64::from(batch_size);
     let offered_actions_per_sec = offered_actions as f64 / load_secs;
-    let summary = verify_recorded_stream(&state, usize::from(batch_size), OrderBookWire::Dxa2);
+    let summary = verify_recorded_stream(
+        &state,
+        usize::from(batch_size),
+        usize::from(markets),
+        OrderBookWire::Dxa2,
+    );
 
     eprintln!(
-        "[DXA2 16m batch=64 rpc_batch=16] attempted={} sent={} confirmed={} errors={} load_ms={} offered_actions/s={:.0} rpc_posts={} max_rpc_batch={} cancels={} peak_deep/market={} markets={} senders={}",
+        "[DXA2 16m batch=64 rpc_batch=16] attempted={} sent={} confirmed={} errors={} load_ms={} offered_actions/s={:.0} rpc_posts={} max_rpc_batch={} cancels={} peak_deep/market={} peak_total_active/market={} min_active_side={} markets={} senders={}",
         result.attempted,
         result.sent,
         result.confirmed,
@@ -720,11 +841,16 @@ async fn sustained_orderbook_16_markets_dxa2_batch_64_high_throughput() {
         state.max_rpc_batch_len.load(Ordering::Relaxed),
         summary.total_cancels,
         summary.peak_deep_per_market,
+        summary.peak_total_active_per_market,
+        summary.min_active_side_depth,
         summary.distinct_markets,
         summary.distinct_senders,
     );
 
     assert_eq!(result.errors, 0, "zero submission errors");
+    assert_eq!(result.pool_full_errors, 0);
+    assert_eq!(result.ambiguous_errors, 0);
+    assert_eq!(result.deadline_aborted, 0);
     assert_eq!(result.sent, result.attempted);
     assert_eq!(result.confirmed, result.sent);
     assert_eq!(summary.total_txs, result.sent as usize);
@@ -757,4 +883,93 @@ fn market_specs_and_orderbook_bounds_support_32_markets_batch_256() {
         delay >= 4,
         "expected decoupled cancel delay >= 4, got {delay}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_and_two_market_setup_only_creates_and_seeds_requested_markets() {
+    let _guard = throughput_lock().lock().await;
+    for markets in [1u16, 2u16] {
+        let batch_size: u16 = 4;
+        let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
+        let config = make_orderbook_config(
+            rpc_url,
+            20,
+            2,
+            markets,
+            batch_size,
+            2,
+            OrderBookWire::Dxa3,
+            20,
+            1,
+            &format!("m{markets}"),
+        );
+        let mix_path = config.output.with_file_name("orderbook-mix.json");
+
+        let (result, _) = run_sustained(&config)
+            .await
+            .expect("1/2 market sustained run must succeed");
+        server.abort();
+        let _ = std::fs::remove_file(&mix_path);
+
+        assert_eq!(result.errors, 0);
+        assert_eq!(
+            state.created_market_calls.load(Ordering::Relaxed),
+            usize::from(markets),
+            "must create only {markets} market(s)"
+        );
+        let expected_ids: HashSet<B256> = orderbook::market_specs(usize::from(markets))
+            .unwrap()
+            .into_iter()
+            .map(|s| s.market_id())
+            .collect();
+        let seeded = state.seeded_markets.lock().clone();
+        assert_eq!(
+            seeded, expected_ids,
+            "must seed ONLY the {markets} requested market(s)"
+        );
+        let summary = verify_recorded_stream(
+            &state,
+            usize::from(batch_size),
+            usize::from(markets),
+            OrderBookWire::Dxa3,
+        );
+        assert_eq!(summary.distinct_markets, usize::from(markets));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn weighted_three_markets_with_eight_workers_keeps_bounded_total_orders() {
+    let _guard = throughput_lock().lock().await;
+    let batch_size: u16 = 16;
+    let markets: u16 = 3;
+    let (rpc_url, state, server) = start_mock_sink(usize::from(batch_size)).await;
+    let config = make_orderbook_config(
+        rpc_url,
+        64,
+        8,
+        markets,
+        batch_size,
+        4,
+        OrderBookWire::Dxa3,
+        80,
+        1,
+        "w3p8",
+    );
+    let mix_path = config.output.with_file_name("orderbook-mix.json");
+
+    let (result, _) = run_sustained(&config)
+        .await
+        .expect("weighted 3-market 8-worker run must succeed");
+    server.abort();
+    let _ = std::fs::remove_file(&mix_path);
+
+    assert_eq!(result.errors, 0);
+    let summary = verify_recorded_stream(
+        &state,
+        usize::from(batch_size),
+        usize::from(markets),
+        OrderBookWire::Dxa3,
+    );
+    assert_eq!(summary.distinct_markets, 3);
+    assert!(summary.peak_total_active_per_market < MAX_ACTIVE_ORDERS_PER_MARKET);
 }

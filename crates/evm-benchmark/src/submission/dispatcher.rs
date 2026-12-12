@@ -62,17 +62,67 @@ impl Submitter {
 
     /// Submit a batch of transactions.
     pub async fn submit_batch(&self, txs: Vec<SignedTxWithMetadata>) -> Result<SubmissionResult> {
+        self.submit_batch_with_deadline(txs, None).await
+    }
+
+    /// Submit a batch of transactions bounded by an optional measurement deadline.
+    pub async fn submit_batch_with_deadline(
+        &self,
+        txs: Vec<SignedTxWithMetadata>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<SubmissionResult> {
         match self {
-            Submitter::Http(dispatcher) => dispatcher.submit_batch(txs).await,
-            Submitter::WebSocket(submitter) => submitter.submit_batch(txs).await,
+            Submitter::Http(dispatcher) => {
+                dispatcher.submit_batch_with_deadline(txs, deadline).await
+            }
+            Submitter::WebSocket(submitter) => {
+                if let Some(d) = deadline {
+                    if std::time::Instant::now() >= d {
+                        return Err(anyhow::Error::new(
+                            crate::submission::rpc::SubmitError::DeadlineExceeded {
+                                in_flight: false,
+                                count: txs.len() as u32,
+                            },
+                        ));
+                    }
+                    let count = txs.len() as u32;
+                    match tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(d),
+                        submitter.submit_batch(txs),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow::Error::new(
+                            crate::submission::rpc::SubmitError::DeadlineExceeded {
+                                in_flight: true,
+                                count,
+                            },
+                        )),
+                    }
+                } else {
+                    submitter.submit_batch(txs).await
+                }
+            }
         }
     }
 
     /// Submit a single transaction.
     pub async fn submit_single(&self, tx: SignedTxWithMetadata) -> Result<SubmissionResult> {
+        self.submit_single_with_deadline(tx, None).await
+    }
+
+    /// Submit a single transaction bounded by an optional measurement deadline.
+    pub async fn submit_single_with_deadline(
+        &self,
+        tx: SignedTxWithMetadata,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<SubmissionResult> {
         match self {
-            Submitter::Http(dispatcher) => dispatcher.submit_single(tx).await,
-            Submitter::WebSocket(submitter) => submitter.submit_single(tx).await,
+            Submitter::Http(dispatcher) => {
+                dispatcher.submit_single_with_deadline(tx, deadline).await
+            }
+            Submitter::WebSocket(_) => self.submit_batch_with_deadline(vec![tx], deadline).await,
         }
     }
 }

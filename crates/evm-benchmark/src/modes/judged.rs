@@ -9,13 +9,14 @@
 //! order with each sender's nonces in sequence.
 
 use super::signed_pool::{SignedPool, partition_tx_count};
-use crate::config::Config;
+use crate::config::{Config, MAX_RPC_BATCH_SIZE};
 use crate::generators::evm_mix::EvmTxDescriptor;
 use crate::generators::judged_mix::{
     self, ACTIVE_DEPTH_PER_SIDE, ACTIVE_LEVELS, Actors, Contracts, MAKER_LOTS, MARKETS, MID,
     RESERVE_LEVELS, RESERVE_OFFSET, SeededOrder, Skeleton,
 };
-use crate::generators::orderbook::{self, MarketSpec, RollingBookConfig};
+use crate::generators::orderbook::{self, MarketSpec, PlannedRollingCounts, RollingBookConfig};
+use crate::generators::orderbook_wire::{DXA3_MAX_MARKETS, OrderBookWire};
 use crate::generators::spot_book::{self, Side};
 use crate::types::{Mix, SignedTxWithMetadata, TransactionType};
 use alloy_consensus::{SignableTransaction, TxLegacy};
@@ -79,12 +80,37 @@ pub(super) async fn prepare_partitioned(
         "the judged mix needs the development governance key 0x01 first in BENCH_KEY (it creates markets and holds TEST-USD/stDS)"
     );
     let rolling = matches!(config.mix, Mix::OrderBookBatch(_));
+    anyhow::ensure!(
+        (1..=MAX_RPC_BATCH_SIZE).contains(&config.rpc_batch_size),
+        "--rpc-batch-size must be between 1 and {MAX_RPC_BATCH_SIZE}, got {}",
+        config.rpc_batch_size
+    );
     let market_count = if rolling {
         usize::from(config.orderbook_markets)
     } else {
         MARKETS.len()
     };
     let specs = orderbook::market_specs(market_count)?;
+    if rolling && config.orderbook_wire == OrderBookWire::Dxa3 {
+        anyhow::ensure!(
+            specs.len() <= DXA3_MAX_MARKETS,
+            "--orderbook-markets ({}) exceeds DXA3 market table cap ({})",
+            specs.len(),
+            DXA3_MAX_MARKETS
+        );
+    }
+
+    struct RollingPartitionPlan {
+        partitions: usize,
+        rpc_batch_group: usize,
+        chunk_size: usize,
+        part_makers: Vec<Vec<Address>>,
+        part_takers: Vec<Vec<Address>>,
+        part_specs: Vec<Vec<MarketSpec>>,
+        part_delays: Vec<usize>,
+    }
+
+    let mut rolling_plan: Option<RollingPartitionPlan> = None;
     let (actors, contracts, skeleton, group_size, batched) = match config.mix {
         Mix::OrderBook(size) | Mix::OrderBookBatch(size) | Mix::OrderBookBatchSeeded(size) => {
             let batched = !matches!(config.mix, Mix::OrderBook(_));
@@ -99,37 +125,72 @@ pub(super) async fn prepare_partitioned(
             } else {
                 orderbook::actors(&addresses)?
             };
+            let skeleton = if rolling {
+                // Compute and validate the exact concrete partition plan BEFORE any setup writes.
+                let max_decoupled =
+                    (parsed_actors.makers.len() / 4).min(parsed_actors.takers.len());
+                let max_legacy = (parsed_actors.makers.len() / 3).min(parsed_actors.takers.len());
+                let max_partitions = if max_decoupled >= 1 {
+                    max_decoupled
+                } else {
+                    max_legacy
+                }
+                .max(1);
+                let partitions = worker_count.clamp(1, max_partitions).min(total.max(1));
+                let rpc_batch_group = (config.rpc_batch_size as usize).max(1);
+                let min_chunk = rpc_batch_group.saturating_mul(4).clamp(16, 1_024);
+                let chunk_size = (8_192 / size.max(1)).clamp(min_chunk, 1_024);
+
+                let mut part_makers: Vec<Vec<Address>> = vec![Vec::new(); partitions];
+                for (i, &maker) in parsed_actors.makers.iter().enumerate() {
+                    part_makers[i % partitions].push(maker);
+                }
+                let mut part_takers: Vec<Vec<Address>> = vec![Vec::new(); partitions];
+                for (i, &taker) in parsed_actors.takers.iter().enumerate() {
+                    part_takers[i % partitions].push(taker);
+                }
+                let part_specs = orderbook::assign_partition_specs(&specs, partitions);
+                let max_parts_per_market = orderbook::max_partitions_per_market(&part_specs);
+                let part_maker_counts: Vec<usize> = part_makers.iter().map(Vec::len).collect();
+                let part_delays: Vec<usize> = part_maker_counts
+                    .iter()
+                    .map(|&m_cnt| {
+                        orderbook::recommended_cancel_delay(
+                            m_cnt,
+                            size,
+                            specs.len(),
+                            max_parts_per_market,
+                        )
+                    })
+                    .collect();
+                orderbook::RollingBook::validate_partitioned(
+                    size,
+                    specs.len(),
+                    &part_specs,
+                    &part_maker_counts,
+                    &part_delays,
+                )?;
+                rolling_plan = Some(RollingPartitionPlan {
+                    partitions,
+                    rpc_batch_group,
+                    chunk_size,
+                    part_makers,
+                    part_takers,
+                    part_specs,
+                    part_delays,
+                });
+                // Seed only the active ladder. Deep targets are created by the load.
+                Skeleton { slots: vec![] }
+            } else {
+                orderbook::plan(count, size)?
+            };
             (
                 parsed_actors,
                 Contracts {
                     tokens: vec![],
                     nfts: vec![],
                 },
-                if rolling {
-                    // Validate overall capacity before any chain setup writes.
-                    let max_decoupled = (addresses.len() * 4 / 5 / 4)
-                        .min(addresses.len() - addresses.len() * 4 / 5);
-                    let est_partitions = worker_count
-                        .max(1)
-                        .min(max_decoupled.max(1))
-                        .min(total.max(1));
-                    let est_delay = orderbook::recommended_cancel_delay(
-                        (addresses.len() * 4 / 5) / est_partitions.max(1),
-                        size,
-                        specs.len(),
-                        est_partitions.div_ceil(specs.len()),
-                    );
-                    orderbook::RollingBook::validate_scaled(
-                        size,
-                        specs.len(),
-                        est_partitions,
-                        est_delay,
-                    )?;
-                    // Seed only the active ladder. Deep targets are created by the load.
-                    Skeleton { slots: vec![] }
-                } else {
-                    orderbook::plan(count, size)?
-                },
+                skeleton,
                 size,
                 batched,
             )
@@ -183,7 +244,7 @@ pub(super) async fn prepare_partitioned(
         ACTIVE_DEPTH_PER_SIDE
     };
     let (seeds, reserve_slots) =
-        if rolling && (specs.len() > MARKETS.len() || active_depth > ACTIVE_DEPTH_PER_SIDE) {
+        if rolling && (specs.len() != MARKETS.len() || active_depth > ACTIVE_DEPTH_PER_SIDE) {
             (
                 seed_rolling_markets(&actors, &specs, active_depth, group_size),
                 Vec::new(),
@@ -215,45 +276,13 @@ pub(super) async fn prepare_partitioned(
             probe_v2(config, client, tx, group_size, index == 3).await?;
         }
 
-        // Partition makers, takers, and markets disjointly across workers so every
-        // worker has its own uncontended signing queue and monotonic nonces.
-        let max_decoupled = (actors.makers.len() / 4).min(actors.takers.len());
-        let max_legacy = (actors.makers.len() / 3).min(actors.takers.len());
-        let max_partitions = if max_decoupled >= 1 {
-            max_decoupled
-        } else {
-            max_legacy
-        }
-        .max(1);
-        let partitions = worker_count.clamp(1, max_partitions).min(total.max(1));
-        let rpc_batch_group = (config.rpc_batch_size as usize).max(1);
-        let partitions_per_market = partitions.div_ceil(specs.len());
-        let chunk_size = (8_192 / group_size).clamp((rpc_batch_group * 4).max(16), 1_024);
-
-        let mut part_makers: Vec<Vec<Address>> = vec![Vec::new(); partitions];
-        for (i, &maker) in actors.makers.iter().enumerate() {
-            part_makers[i % partitions].push(maker);
-        }
-        let mut part_takers: Vec<Vec<Address>> = vec![Vec::new(); partitions];
-        for (i, &taker) in actors.takers.iter().enumerate() {
-            part_takers[i % partitions].push(taker);
-        }
-        let part_specs: Vec<Vec<MarketSpec>> = if specs.len() >= partitions {
-            let mut assigned = vec![Vec::new(); partitions];
-            for (m, &spec) in specs.iter().enumerate() {
-                assigned[m % partitions].push(spec);
-            }
-            assigned
-        } else if specs.len() == MARKETS.len() && specs.iter().any(|s| s.weight != specs[0].weight)
-        {
-            vec![specs.clone(); partitions]
-        } else {
-            (0..partitions)
-                .map(|p| vec![specs[p % specs.len()]])
-                .collect()
-        };
+        let mut plan = rolling_plan.expect("rolling partition plan validated upfront");
+        let partitions = plan.partitions;
+        let rpc_batch_group = plan.rpc_batch_group;
+        let chunk_size = plan.chunk_size;
 
         let mut cancel_delays = Vec::with_capacity(partitions);
+        let mut planned_counts = PlannedRollingCounts::default();
         let mut pool_futures = Vec::with_capacity(partitions);
         let chain_id = config.chain_id;
 
@@ -262,16 +291,9 @@ pub(super) async fn prepare_partitioned(
             if part_total == 0 {
                 continue;
             }
-            let makers = std::mem::take(&mut part_makers[p]);
-            let takers = std::mem::take(&mut part_takers[p]);
-            let delay = orderbook::recommended_cancel_delay(
-                makers.len(),
-                group_size,
-                specs.len(),
-                partitions_per_market,
-            );
-            orderbook::RollingBook::validate_scaled(group_size, specs.len(), partitions, delay)?;
-            cancel_delays.push(delay);
+            let makers = std::mem::take(&mut plan.part_makers[p]);
+            let takers = std::mem::take(&mut plan.part_takers[p]);
+            let delay = plan.part_delays[p];
 
             let mut part_nonces = HashMap::with_capacity(makers.len() + takers.len());
             let mut part_keyring = HashMap::with_capacity(makers.len() + takers.len());
@@ -289,7 +311,7 @@ pub(super) async fn prepare_partitioned(
             let book = orderbook::RollingBook::new_scaled(
                 part_actors,
                 part_nonces.clone(),
-                part_specs[p].clone(),
+                plan.part_specs[p].clone(),
                 RollingBookConfig {
                     batch_size: group_size,
                     wire: config.orderbook_wire,
@@ -297,6 +319,12 @@ pub(super) async fn prepare_partitioned(
                     partition_id: u16::try_from(p).context("partition id overflow")?,
                 },
             )?;
+            let effective_delay = book.cancel_delay();
+            cancel_delays.push(effective_delay);
+            planned_counts.add_assign(orderbook::planned_rolling_tx_counts(
+                part_total,
+                effective_delay,
+            ));
             let mut stream = book.into_stream(part_total);
             pool_futures.push(SignedPool::rolling_strided(
                 part_total,
@@ -312,8 +340,6 @@ pub(super) async fn prepare_partitioned(
         }
 
         let pools = futures::future::try_join_all(pool_futures).await?;
-        let cycles = total / 5;
-        let tail = total % 5;
         let market_records: Vec<Value> = specs
             .iter()
             .map(|spec| {
@@ -345,9 +371,9 @@ pub(super) async fn prepare_partitioned(
             "group_size": group_size, "actions_per_transaction": group_size, "planned_transactions": total,
             "planned_actions": total * group_size, "signing_chunk_transactions": chunk_size,
             "planned_by_action": {
-                "SpotPlace": (cycles * 3 + tail.min(3)) * group_size,
-                "SpotCancel": (cycles + usize::from(tail >= 4)) * group_size,
-                "SpotTake": cycles * group_size,
+                "SpotPlace": planned_counts.place_txs * group_size,
+                "SpotCancel": planned_counts.cancel_txs * group_size,
+                "SpotTake": planned_counts.take_txs * group_size,
             },
             "markets_created": created,
             "seeded": {

@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::generators::evm_mix::EvmMixGenerator;
 use crate::metrics::MetricsExporter;
 use crate::signing::BatchSigner;
+use crate::submission::rpc::SubmitError;
 use crate::submission::{BlockTracker, LatencyTracker, Submitter};
 use crate::types::{
     Mix, SubmissionErrorSummary, SustainedResult, TestMode, TransactionType, WindowEntry,
@@ -11,6 +12,7 @@ use crate::types::{
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use anyhow::Result;
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -441,11 +443,17 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
     timeline_handle.abort();
     let mut merged_submit_log: Vec<(B256, u64, TransactionType)> = Vec::new();
     let mut merged_errors: Vec<SubmissionErrorSummary> = Vec::new();
+    let mut pool_full_errors = 0u32;
+    let mut ambiguous_errors = 0u32;
+    let mut deadline_aborted = 0u32;
     for completion in workers {
         match completion.map_err(anyhow::Error::from).and_then(|r| r) {
             Ok(output) => {
                 merged_submit_log.extend(output.submit_log);
                 merged_errors.extend(output.errors);
+                pool_full_errors = pool_full_errors.saturating_add(output.pool_full_errors);
+                ambiguous_errors = ambiguous_errors.saturating_add(output.ambiguous_errors);
+                deadline_aborted = deadline_aborted.saturating_add(output.deadline_aborted);
             }
             Err(error) => {
                 tracker_handle.abort();
@@ -533,6 +541,9 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
         confirmed,
         pending,
         errors,
+        pool_full_errors,
+        ambiguous_errors,
+        deadline_aborted,
         outcomes,
         valid,
         invalid_reason,
@@ -572,6 +583,19 @@ pub async fn run_sustained(config: &Config) -> Result<(SustainedResult, u128)> {
 struct WorkerOutput {
     submit_log: Vec<(B256, u64, TransactionType)>,
     errors: Vec<SubmissionErrorSummary>,
+    pool_full_errors: u32,
+    ambiguous_errors: u32,
+    deadline_aborted: u32,
+}
+
+#[derive(Default)]
+struct WorkerAccounting {
+    submit_log: Vec<(B256, u64, TransactionType)>,
+    errors: Vec<SubmissionErrorSummary>,
+    pool_full_errors: u32,
+    ambiguous_errors: u32,
+    deadline_aborted: u32,
+    blocked_senders: HashSet<Address>,
 }
 
 fn is_spot_method(method: TransactionType) -> bool {
@@ -585,23 +609,35 @@ fn is_spot_method(method: TransactionType) -> bool {
     )
 }
 
+/// Record outcomes from one single-tx or batched RPC dispatch.
+///
+/// Returns `Ok(true)` if the measurement deadline expired and the worker must stop.
 #[allow(clippy::too_many_arguments)]
-fn record_submission_outcome(
-    batch_len: u32,
+fn record_partitioned_outcome(
+    batch_senders: &[Address],
     submit_time: Instant,
     submit_wall: SystemTime,
     outcome: Result<crate::submission::rpc::SubmissionResult>,
     tracker: &LatencyTracker,
+    attempted_count: &AtomicU32,
     sent_count: &AtomicU32,
     error_count: &AtomicU32,
     metrics: &MetricsExporter,
     record_submit_log: bool,
-    local_submit_log: &mut Vec<(B256, u64, TransactionType)>,
-    local_errors: &mut Vec<SubmissionErrorSummary>,
-) -> Result<()> {
+    acct: &mut WorkerAccounting,
+) -> Result<bool> {
+    let batch_len = batch_senders.len() as u32;
     match outcome {
         Ok(result) => {
+            let attempted_in_batch = batch_len.saturating_sub(
+                result
+                    .deadline_aborted
+                    .saturating_sub(result.ambiguous_errors),
+            );
+            attempted_count.fetch_add(attempted_in_batch, Ordering::Relaxed);
             let accepted = result.accepted_txs.len() as u32;
+            let actual_submit_time = result.dispatched_at.unwrap_or(submit_time);
+            let actual_submit_wall = result.dispatched_wall.unwrap_or(submit_wall);
             if accepted > 0 {
                 if result
                     .accepted_txs
@@ -626,11 +662,140 @@ fn record_submission_outcome(
                         tx.sender,
                         tx.gas_limit,
                         tx.method,
-                        submit_time,
+                        actual_submit_time,
                     );
                 }
                 if record_submit_log {
-                    let micros = unix_micros(submit_wall);
+                    let micros = unix_micros(actual_submit_wall);
+                    acct.submit_log.extend(
+                        result
+                            .accepted_txs
+                            .iter()
+                            .map(|tx| (tx.hash, micros, tx.method)),
+                    );
+                }
+                metrics.inc_transactions_submitted(accepted as u64);
+                sent_count.fetch_add(accepted, Ordering::Relaxed);
+            }
+            if !result.pool_full_txs.is_empty() {
+                acct.pool_full_errors = acct
+                    .pool_full_errors
+                    .saturating_add(result.pool_full_txs.len() as u32);
+            }
+            if result.ambiguous_errors > 0 {
+                acct.ambiguous_errors = acct
+                    .ambiguous_errors
+                    .saturating_add(result.ambiguous_errors);
+            }
+            if result.deadline_aborted > 0 {
+                acct.deadline_aborted = acct
+                    .deadline_aborted
+                    .saturating_add(result.deadline_aborted);
+            }
+            if !result.failed_senders.is_empty() {
+                acct.blocked_senders.extend(result.failed_senders);
+            }
+            if result.errors > 0 {
+                metrics.inc_transactions_failed(result.errors as u64);
+                error_count.fetch_add(result.errors, Ordering::Relaxed);
+                acct.errors.extend(result.error_summaries);
+            }
+            Ok(result.deadline_aborted > 0)
+        }
+        Err(e) => match e.downcast_ref::<SubmitError>() {
+            Some(SubmitError::DeadlineExceeded {
+                in_flight: false,
+                count,
+            }) => {
+                // Aborted before transmitting over the wire: never counted as accepted or sent.
+                acct.deadline_aborted = acct.deadline_aborted.saturating_add(*count);
+                Ok(true)
+            }
+            Some(SubmitError::DeadlineExceeded {
+                in_flight: true,
+                count,
+            }) => {
+                attempted_count.fetch_add(*count, Ordering::Relaxed);
+                metrics.inc_transactions_failed(*count as u64);
+                error_count.fetch_add(*count, Ordering::Relaxed);
+                acct.ambiguous_errors = acct.ambiguous_errors.saturating_add(*count);
+                acct.deadline_aborted = acct.deadline_aborted.saturating_add(*count);
+                acct.blocked_senders.extend(batch_senders.iter().copied());
+                acct.errors
+                    .push(SubmissionErrorSummary::new(e.to_string(), *count));
+                Ok(true)
+            }
+            Some(SubmitError::AmbiguousTransport { count, .. }) => {
+                attempted_count.fetch_add(*count, Ordering::Relaxed);
+                metrics.inc_transactions_failed(*count as u64);
+                error_count.fetch_add(*count, Ordering::Relaxed);
+                acct.ambiguous_errors = acct.ambiguous_errors.saturating_add(*count);
+                acct.blocked_senders.extend(batch_senders.iter().copied());
+                acct.errors
+                    .push(SubmissionErrorSummary::new(e.to_string(), *count));
+                Ok(false)
+            }
+            _ => {
+                attempted_count.fetch_add(batch_len, Ordering::Relaxed);
+                metrics.inc_transactions_failed(batch_len as u64);
+                error_count.fetch_add(batch_len, Ordering::Relaxed);
+                acct.blocked_senders.extend(batch_senders.iter().copied());
+                acct.errors
+                    .push(SubmissionErrorSummary::new(e.to_string(), batch_len));
+                Ok(false)
+            }
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+fn record_submission_outcome(
+    batch_len: u32,
+    submit_time: Instant,
+    submit_wall: SystemTime,
+    outcome: Result<crate::submission::rpc::SubmissionResult>,
+    tracker: &LatencyTracker,
+    sent_count: &AtomicU32,
+    error_count: &AtomicU32,
+    metrics: &MetricsExporter,
+    record_submit_log: bool,
+    local_submit_log: &mut Vec<(B256, u64, TransactionType)>,
+    local_errors: &mut Vec<SubmissionErrorSummary>,
+) -> Result<()> {
+    match outcome {
+        Ok(result) => {
+            let accepted = result.accepted_txs.len() as u32;
+            let actual_submit_time = result.dispatched_at.unwrap_or(submit_time);
+            let actual_submit_wall = result.dispatched_wall.unwrap_or(submit_wall);
+            if accepted > 0 {
+                if result
+                    .accepted_txs
+                    .iter()
+                    .any(|tx| is_spot_method(tx.method))
+                {
+                    anyhow::ensure!(
+                        result.hashes.len() == result.accepted_txs.len()
+                            && result.accepted_txs.iter().zip(&result.hashes).all(
+                                |(tx, reply_hash)| {
+                                    !is_spot_method(tx.method)
+                                        || reply_hash.parse::<B256>().ok() == Some(tx.hash)
+                                }
+                            ),
+                        "RPC returned the wrong hash for a spot order transaction"
+                    );
+                }
+                for tx in &result.accepted_txs {
+                    tracker.record_submit_at(
+                        tx.hash,
+                        tx.nonce,
+                        tx.sender,
+                        tx.gas_limit,
+                        tx.method,
+                        actual_submit_time,
+                    );
+                }
+                if record_submit_log {
+                    let micros = unix_micros(actual_submit_wall);
                     local_submit_log.extend(
                         result
                             .accepted_txs
@@ -657,7 +822,8 @@ fn record_submission_outcome(
 }
 
 /// Lock-free worker draining an owned disjoint [`SignedPool`] partition with optional
-/// JSON-RPC batching (`rpc_batch_size > 1`) and local log/error buffering.
+/// JSON-RPC batching (`rpc_batch_size > 1`), deadline-bounded RPC dispatch/retries,
+/// per-sender nonce integrity on rejections, and local log/error buffering.
 #[allow(clippy::too_many_arguments)]
 async fn run_partitioned_worker(
     dispatcher: Arc<Submitter>,
@@ -673,11 +839,11 @@ async fn run_partitioned_worker(
     rpc_batch_size: usize,
     record_submit_log: bool,
 ) -> Result<WorkerOutput> {
-    let mut local_submit_log = Vec::new();
-    let mut local_errors = Vec::new();
+    let mut acct = WorkerAccounting::default();
     let batch_size = rpc_batch_size.max(1);
 
-    let run_deadline = tokio::time::Instant::from_std(start + duration);
+    let std_deadline = start + duration;
+    let run_deadline = tokio::time::Instant::from_std(std_deadline);
 
     if batch_size == 1 {
         loop {
@@ -692,31 +858,47 @@ async fn run_partitioned_worker(
             if offset >= duration {
                 break;
             }
-            let deadline = start + offset;
-            if deadline > Instant::now() {
-                tokio::time::sleep_until(deadline.into()).await;
+            let scheduled = start + offset;
+            if scheduled > Instant::now() {
+                tokio::time::sleep_until(scheduled.min(std_deadline).into()).await;
             }
-            if start.elapsed() >= duration {
+            if Instant::now() >= std_deadline {
+                acct.deadline_aborted = acct.deadline_aborted.saturating_add(1);
                 break;
             }
+            if acct.blocked_senders.contains(&signed_tx.sender) {
+                attempted_count.fetch_add(1, Ordering::Relaxed);
+                error_count.fetch_add(1, Ordering::Relaxed);
+                metrics.inc_transactions_failed(1);
+                acct.errors.push(SubmissionErrorSummary::new(
+                    "sender halted after rejected or ambiguous nonce",
+                    1,
+                ));
+                continue;
+            }
 
-            attempted_count.fetch_add(1, Ordering::Relaxed);
+            let sender = signed_tx.sender;
             let submit_time = Instant::now();
             let submit_wall = SystemTime::now();
-            let outcome = dispatcher.submit_single(signed_tx).await;
-            record_submission_outcome(
-                1,
+            let outcome = dispatcher
+                .submit_single_with_deadline(signed_tx, Some(std_deadline))
+                .await;
+            let expired = record_partitioned_outcome(
+                &[sender],
                 submit_time,
                 submit_wall,
                 outcome,
                 &tracker,
+                &attempted_count,
                 &sent_count,
                 &error_count,
                 &metrics,
                 record_submit_log,
-                &mut local_submit_log,
-                &mut local_errors,
+                &mut acct,
             )?;
+            if expired {
+                break;
+            }
         }
     } else {
         loop {
@@ -732,46 +914,85 @@ async fn run_partitioned_worker(
             if first_offset >= duration {
                 break;
             }
-            let batch_txs: Vec<_> = items
+            let in_window: Vec<_> = items
                 .into_iter()
                 .filter(|(idx, _)| dispatch_offset(*idx, target_tps) < duration)
                 .map(|(_, tx)| tx)
                 .collect();
-            if batch_txs.is_empty() {
+            if in_window.is_empty() {
                 break;
             }
-            let deadline = start + first_offset;
-            if deadline > Instant::now() {
-                tokio::time::sleep_until(deadline.into()).await;
+            let scheduled = start + first_offset;
+            if scheduled > Instant::now() {
+                tokio::time::sleep_until(scheduled.min(std_deadline).into()).await;
             }
-            if start.elapsed() >= duration {
+            if Instant::now() >= std_deadline {
+                acct.deadline_aborted =
+                    acct.deadline_aborted.saturating_add(in_window.len() as u32);
                 break;
             }
 
-            let batch_len = batch_txs.len() as u32;
-            attempted_count.fetch_add(batch_len, Ordering::Relaxed);
+            // Preserve sender nonce integrity: never transmit a higher nonce for a sender
+            // whose earlier nonce was rejected (pool-full/RPC error) or left ambiguous.
+            let mut batch_txs = Vec::with_capacity(in_window.len());
+            let mut skipped_count = 0u32;
+            for tx in in_window {
+                if acct.blocked_senders.contains(&tx.sender) {
+                    skipped_count += 1;
+                } else {
+                    batch_txs.push(tx);
+                }
+            }
+            if skipped_count > 0 {
+                attempted_count.fetch_add(skipped_count, Ordering::Relaxed);
+                error_count.fetch_add(skipped_count, Ordering::Relaxed);
+                metrics.inc_transactions_failed(skipped_count as u64);
+                acct.errors.push(SubmissionErrorSummary::new(
+                    "sender halted after rejected or ambiguous nonce",
+                    skipped_count,
+                ));
+            }
+            if batch_txs.is_empty() {
+                continue;
+            }
+
+            let batch_senders: Vec<Address> = batch_txs.iter().map(|tx| tx.sender).collect();
             let submit_time = Instant::now();
             let submit_wall = SystemTime::now();
-            let outcome = dispatcher.submit_batch(batch_txs).await;
-            record_submission_outcome(
-                batch_len,
+            let outcome = dispatcher
+                .submit_batch_with_deadline(batch_txs, Some(std_deadline))
+                .await;
+            let expired = record_partitioned_outcome(
+                &batch_senders,
                 submit_time,
                 submit_wall,
                 outcome,
                 &tracker,
+                &attempted_count,
                 &sent_count,
                 &error_count,
                 &metrics,
                 record_submit_log,
-                &mut local_submit_log,
-                &mut local_errors,
+                &mut acct,
             )?;
+            if expired {
+                break;
+            }
         }
     }
 
+    // Account for any scheduled in-window transactions left unsent in the pool at deadline.
+    let unsent_in_window = pool.remaining_in_window(duration, target_tps, dispatch_offset);
+    if unsent_in_window > 0 {
+        acct.deadline_aborted = acct.deadline_aborted.saturating_add(unsent_in_window);
+    }
+
     Ok(WorkerOutput {
-        submit_log: local_submit_log,
-        errors: local_errors,
+        submit_log: acct.submit_log,
+        errors: acct.errors,
+        pool_full_errors: acct.pool_full_errors,
+        ambiguous_errors: acct.ambiguous_errors,
+        deadline_aborted: acct.deadline_aborted,
     })
 }
 
@@ -1247,6 +1468,9 @@ mod tests {
             accepted: 500,
             confirmed: 480,
             pending: 10,
+            pool_full_errors: 0,
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
             outcomes: Default::default(),
             errors: 10,
             valid: false,
@@ -1442,6 +1666,9 @@ mod tests {
             accepted: 950,
             confirmed: 900,
             pending: 50,
+            pool_full_errors: 50,
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
             outcomes: Default::default(),
             errors: 50,
             valid: false,
@@ -1478,6 +1705,9 @@ mod tests {
             accepted: 100,
             confirmed: 90,
             pending: 5,
+            pool_full_errors: 0,
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
             outcomes: Default::default(),
             errors: 5,
             valid: false,
@@ -2081,5 +2311,132 @@ mod tests {
         assert_eq!(tracker.pending_count(), 8);
         assert_eq!(output.submit_log.len(), 8);
         assert!(output.errors.is_empty());
+        assert_eq!(output.pool_full_errors, 0);
+        assert_eq!(output.ambiguous_errors, 0);
+        assert_eq!(output.deadline_aborted, 0);
+    }
+
+    #[tokio::test]
+    async fn partitioned_worker_tracks_pool_full_and_halts_sender_nonces() {
+        let server = MockServer::start().await;
+        let sender_a = Address::with_last_byte(0xaa);
+        let sender_b = Address::with_last_byte(0xbb);
+
+        let mk = |sender: Address, nonce: u64, byte: u8| {
+            let mut tx = sample_signed_tx(nonce);
+            tx.sender = sender;
+            tx.hash = B256::with_last_byte(byte);
+            tx
+        };
+        let txs = vec![
+            mk(sender_a, 1, 1),
+            mk(sender_b, 1, 2),
+            mk(sender_a, 2, 3),
+            mk(sender_b, 2, 4),
+        ];
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_for_mock = calls.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let items = body.as_array().expect("JSON-RPC batch array");
+                let call_idx = calls_for_mock.fetch_add(1, Ordering::Relaxed);
+                if call_idx == 0 {
+                    // Reject sender_a:1 with txpool is full, accept sender_b:1.
+                    assert_eq!(items.len(), 2);
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                        {"jsonrpc": "2.0", "id": 0, "error": {"code": -32000, "message": "txpool is full"}},
+                        {"jsonrpc": "2.0", "id": 1, "result": format!("{:?}", B256::with_last_byte(2))}
+                    ]))
+                } else {
+                    // Sender A must be halted so ONLY sender_b:2 is transmitted (zero nonce gap).
+                    assert_eq!(items.len(), 1);
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                        {"jsonrpc": "2.0", "id": 0, "result": format!("{:?}", B256::with_last_byte(4))}
+                    ]))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let tracker = Arc::new(LatencyTracker::new());
+        let attempted = Arc::new(AtomicU32::new(0));
+        let sent = Arc::new(AtomicU32::new(0));
+        let errors = Arc::new(AtomicU32::new(0));
+        let output = run_partitioned_worker(
+            make_submitter(&server.uri()),
+            tracker.clone(),
+            attempted.clone(),
+            sent.clone(),
+            errors.clone(),
+            test_metrics(),
+            Duration::from_secs(5),
+            10_000.0,
+            Instant::now(),
+            SignedPool::ready(txs),
+            2,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(attempted.load(Ordering::Acquire), 4);
+        assert_eq!(sent.load(Ordering::Acquire), 2);
+        assert_eq!(errors.load(Ordering::Acquire), 2);
+        assert_eq!(output.pool_full_errors, 1);
+        assert_eq!(output.ambiguous_errors, 0);
+        assert_eq!(output.deadline_aborted, 0);
+    }
+
+    #[tokio::test]
+    async fn partitioned_worker_bounds_inflight_rpc_by_deadline_and_counts_missed_txs() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(500))
+                    .set_body_json(serde_json::json!([
+                        {"jsonrpc": "2.0", "id": 0, "result": "0x01"},
+                        {"jsonrpc": "2.0", "id": 1, "result": "0x02"}
+                    ])),
+            )
+            .mount(&server)
+            .await;
+
+        let txs: Vec<_> = (1..=8u64).map(sample_signed_tx).collect();
+        let tracker = Arc::new(LatencyTracker::new());
+        let attempted = Arc::new(AtomicU32::new(0));
+        let sent = Arc::new(AtomicU32::new(0));
+        let errors = Arc::new(AtomicU32::new(0));
+        let started = Instant::now();
+        let output = run_partitioned_worker(
+            make_submitter(&server.uri()),
+            tracker,
+            attempted.clone(),
+            sent.clone(),
+            errors.clone(),
+            test_metrics(),
+            Duration::from_millis(60),
+            10_000.0,
+            started,
+            SignedPool::ready(txs),
+            2,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "worker must abort at deadline instead of waiting for 500ms server delay"
+        );
+        assert_eq!(sent.load(Ordering::Acquire), 0);
+        assert_eq!(attempted.load(Ordering::Acquire), 2);
+        assert_eq!(errors.load(Ordering::Acquire), 2);
+        assert_eq!(output.ambiguous_errors, 2);
+        // 2 in-flight aborted + 6 remaining in-window scheduled txs.
+        assert_eq!(output.deadline_aborted, 8);
     }
 }

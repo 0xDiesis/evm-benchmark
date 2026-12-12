@@ -6,7 +6,8 @@ use super::judged_mix::{
     Skeleton, Slot, TAKER_LOTS,
 };
 use super::orderbook_wire::{
-    OrderBookWire, WireAction, encode_batch_wire, encode_dxa2, wire_action_precharge,
+    DXA3_MAX_MARKETS, OrderBookWire, WireAction, encode_batch_wire, encode_dxa2,
+    wire_action_precharge,
 };
 use super::spot_book::{self, Side};
 use crate::types::TransactionType;
@@ -169,27 +170,164 @@ pub fn rolling_active_depth_per_side(batch_size: usize, market_count: usize) -> 
     }
 }
 
+/// SplitMix64 finalizer — a full 64-bit bijection used to mix all 64 bits of
+/// initial nonce entropy into compact DXA3 client order identifiers.
+const fn splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+/// Derive a guaranteed-nonzero compact 64-bit client order ID with full 64-bit
+/// `init_nonce` avalanche and bijective collision freedom within a run.
+pub fn compact_client_id(init_nonce: u64, partition_id: u16, cycle: u64, lane: usize) -> u64 {
+    let epoch_mask = splitmix64(init_nonce.wrapping_add(0x9e37_79b9_7f4a_7c15))
+        ^ splitmix64(u64::from(partition_id).wrapping_mul(0x517c_c1b7_2722_0a95));
+    // Reserve bit 63 for the zero-avoidance fallback so within-run sequences
+    // (cycle < 2^47, lane < 65,536) are strictly injective through splitmix64.
+    let seq = ((cycle & 0x0000_7FFF_FFFF_FFFF) << 16) | ((lane as u64) & 0xFFFF);
+    let mixed = splitmix64(seq ^ epoch_mask);
+    if mixed != 0 {
+        mixed
+    } else {
+        splitmix64((seq | (1u64 << 63)) ^ epoch_mask)
+    }
+}
+
+/// Assign market specs across `partitions` workers.
+///
+/// - Weighted legacy market sets (such as default 3 markets with 40/35/25 weights)
+///   keep all markets on every partition so the exact historical distribution is
+///   preserved regardless of worker count; capacity validation counts all `partitions`
+///   as targeting every market.
+/// - Uniform market sets (`count == 1` or `count > 3`) assign disjoint market subsets
+///   when `specs.len() >= partitions`, or round-robin single markets when `partitions > specs.len()`.
+pub fn assign_partition_specs(specs: &[MarketSpec], partitions: usize) -> Vec<Vec<MarketSpec>> {
+    let p = partitions.max(1);
+    if specs.is_empty() {
+        return vec![Vec::new(); p];
+    }
+    let is_weighted = specs.iter().any(|s| s.weight != specs[0].weight);
+    if is_weighted {
+        return vec![specs.to_vec(); p];
+    }
+    if specs.len() >= p {
+        let mut assigned = vec![Vec::new(); p];
+        for (m, &spec) in specs.iter().enumerate() {
+            assigned[m % p].push(spec);
+        }
+        assigned
+    } else {
+        (0..p).map(|idx| vec![specs[idx % specs.len()]]).collect()
+    }
+}
+
+/// Exact maximum number of partitions that can target any single market under `part_specs`.
+pub fn max_partitions_per_market(part_specs: &[Vec<MarketSpec>]) -> usize {
+    let mut counts: HashMap<B256, usize> = HashMap::new();
+    for specs in part_specs {
+        for spec in specs {
+            *counts.entry(spec.market_id()).or_insert(0) += 1;
+        }
+    }
+    counts.into_values().max().unwrap_or(1)
+}
+
+/// Number of deep makers carved out of `makers_in_partition` in decoupled mode.
+pub(crate) fn deep_maker_count(makers_in_partition: usize) -> usize {
+    if makers_in_partition < 4 {
+        0
+    } else {
+        (makers_in_partition / 3).max(2)
+    }
+}
+
+/// Exact transaction counts emitted by one [`RollingStream`] partition of length
+/// `total_txs` with configured `cancel_delay`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlannedRollingCounts {
+    pub place_txs: usize,
+    pub cancel_txs: usize,
+    pub take_txs: usize,
+}
+
+impl PlannedRollingCounts {
+    pub fn add_assign(&mut self, other: Self) {
+        self.place_txs += other.place_txs;
+        self.cancel_txs += other.cancel_txs;
+        self.take_txs += other.take_txs;
+    }
+
+    pub fn total(&self) -> usize {
+        self.place_txs + self.cancel_txs + self.take_txs
+    }
+}
+
+/// Compute the exact `(place_txs, cancel_txs, take_txs)` emitted by `RollingStream`
+/// for any `total_txs` and `cancel_delay` (mirrors `RollingStream::refill_buffer` exactly).
+pub fn planned_rolling_tx_counts(total_txs: usize, cancel_delay: usize) -> PlannedRollingCounts {
+    let max_cycles = total_txs / 5;
+    let effective_delay = if cancel_delay > 0 {
+        cancel_delay.min(max_cycles)
+    } else {
+        0
+    };
+    let tail = total_txs % 5;
+    if effective_delay == 0 {
+        return PlannedRollingCounts {
+            place_txs: max_cycles * 3 + tail.min(3),
+            cancel_txs: max_cycles + usize::from(tail >= 4),
+            take_txs: max_cycles,
+        };
+    }
+    // Decoupled mode runs `W` warmup cycles (3 Place + 1 Take), `max_cycles - W` steady cycles
+    // (3 Place + 1 Cancel + 1 Take), and `W` wind-down cancels => exactly `3 * max_cycles` Place,
+    // `max_cycles` Cancel, `max_cycles` Take, plus active-only tails `[Place, Place, Take]`.
+    let (tail_place, tail_take) = match tail {
+        0 => (0, 0),
+        1 => (1, 0),
+        2 => (2, 0),
+        3 => (2, 1),
+        4 => (3, 1),
+        _ => unreachable!(),
+    };
+    PlannedRollingCounts {
+        place_txs: max_cycles * 3 + tail_place,
+        cancel_txs: max_cycles,
+        take_txs: max_cycles + tail_take,
+    }
+}
+
 /// Choose a safe cancel-delay window `W` (cycles between deep place and its cancel)
 /// for a partition so that every 5-tx cycle has 5 distinct senders and peak active orders
-/// stay strictly below `MAX_ACTIVE_ORDERS_PER_MARKET`.
+/// stay strictly below `MAX_ACTIVE_ORDERS_PER_MARKET` even under worst-case cross-sender skew.
 pub fn recommended_cancel_delay(
     makers_in_partition: usize,
     batch_size: usize,
     market_count: usize,
-    partitions_per_market: usize,
+    partitions_on_market: usize,
 ) -> usize {
-    if makers_in_partition < 4 || batch_size == 0 || partitions_per_market == 0 {
+    if makers_in_partition < 4 || batch_size == 0 || partitions_on_market == 0 {
         return 0;
     }
-    let deep_makers = (makers_in_partition / 3).max(2);
+    let deep_makers = deep_maker_count(makers_in_partition);
+    let active_makers = makers_in_partition.saturating_sub(deep_makers);
     let max_by_makers = deep_makers.saturating_sub(1);
     let active_depth = rolling_active_depth_per_side(batch_size, market_count);
-    let headroom = MAX_ACTIVE_ORDERS_PER_MARKET.saturating_sub(2 * active_depth);
-    let denom = partitions_per_market.saturating_mul(batch_size);
+    let active_skew_orders = partitions_on_market
+        .saturating_mul(active_makers.max(2))
+        .saturating_mul(batch_size);
+    let headroom = MAX_ACTIVE_ORDERS_PER_MARKET
+        .saturating_sub(2 * active_depth)
+        .saturating_sub(active_skew_orders);
+    let denom = partitions_on_market.saturating_mul(batch_size);
     if denom == 0 {
         return 0;
     }
-    let max_by_capacity = (headroom / denom).saturating_sub(2);
+    let max_by_capacity = (headroom / denom).saturating_sub(1);
     DEFAULT_CANCEL_DELAY.min(max_by_makers).min(max_by_capacity)
 }
 
@@ -267,15 +405,19 @@ impl RollingBook {
         Ok(())
     }
 
-    /// Capacity validation for multi-market, partitioned, decoupled-nonce rolling runs.
+    /// Conservative per-market active-order capacity check across concrete worker partitions.
     ///
-    /// Guarantees peak active orders per market stay strictly below
-    /// `MAX_ACTIVE_ORDERS_PER_MARKET` (`32,768`) indefinitely.
-    pub(crate) fn validate_scaled(
+    /// Accounts for seeded active ladders (`2 * active_depth`), worst-case uncanceled deep
+    /// placements per market (every deep maker alternating Place/Cancel can hold at most 1
+    /// uncanceled deep batch even under arbitrary cross-sender execution skew), and worst-case
+    /// in-flight active maker placements ahead of takers (`active_makers.max(2)` per partition
+    /// targeting a market in decoupled mode, or `2` per partition in legacy mode).
+    pub(crate) fn validate_partitioned(
         size: usize,
         market_count: usize,
-        partitions: usize,
-        cancel_delay: usize,
+        part_specs: &[Vec<MarketSpec>],
+        part_maker_counts: &[usize],
+        part_delays: &[usize],
     ) -> Result<()> {
         ensure!(
             size > 0 && size <= usize::from(u16::MAX),
@@ -286,25 +428,63 @@ impl RollingBook {
             (1..=usize::from(MAX_MARKETS)).contains(&market_count),
             "order-book market count must be in 1..={MAX_MARKETS}"
         );
-        ensure!(partitions > 0, "partition count must be > 0");
+        ensure!(
+            !part_specs.is_empty()
+                && part_specs.len() == part_maker_counts.len()
+                && part_specs.len() == part_delays.len(),
+            "partition metadata mismatch"
+        );
         let active_depth = rolling_active_depth_per_side(size, market_count);
-        let partitions_per_market = partitions.div_ceil(market_count);
-        let peak_per_market = if cancel_delay == 0 {
-            // Legacy bound when deep cancels share a cycle without a bounded ring.
-            2 * active_depth + partitions_per_market.saturating_mul(size).saturating_mul(3)
-        } else {
-            // Bounded ring: at most `cancel_delay` deep batches + 2 active batches in flight
-            // per partition targeting this market.
-            2 * active_depth
-                + partitions_per_market
-                    .saturating_mul(cancel_delay + 2)
-                    .saturating_mul(size)
-        };
+        let mut market_batches: HashMap<B256, usize> = HashMap::new();
+
+        for p in 0..part_specs.len() {
+            let makers = part_maker_counts[p];
+            let delay = part_delays[p];
+            let (deep_batches, active_batches) = if delay == 0 {
+                // Legacy same-cycle mode: every maker can have 1 uncanceled deep batch
+                // before its nonce+1 cancel executes, plus 2 in-cycle active batches.
+                (makers, 2usize)
+            } else {
+                let deep_makers = deep_maker_count(makers);
+                let active_makers = makers.saturating_sub(deep_makers);
+                // Decoupled mode: each deep maker strictly alternates Place/Cancel so it
+                // holds <= 1 uncanceled deep batch even under cross-sender skew (and at
+                // least `delay + 1` in steady order), plus all active makers ahead of takers.
+                (deep_makers.max(delay + 1), active_makers.max(2))
+            };
+            let part_total_batches = deep_batches.saturating_add(active_batches);
+            for spec in &part_specs[p] {
+                let entry = market_batches.entry(spec.market_id()).or_insert(0);
+                *entry = entry.saturating_add(part_total_batches);
+            }
+        }
+
+        let max_batches_on_any_market = market_batches.into_values().max().unwrap_or(0);
+        let peak_per_market =
+            (2 * active_depth).saturating_add(max_batches_on_any_market.saturating_mul(size));
         ensure!(
             peak_per_market <= MAX_ACTIVE_ORDERS_PER_MARKET,
-            "orderbook-batch peak active orders/market ({peak_per_market}) exceeds cap ({MAX_ACTIVE_ORDERS_PER_MARKET}) for batch={size}, markets={market_count}, partitions={partitions}, cancel_delay={cancel_delay}"
+            "orderbook-batch worst-case active orders/market ({peak_per_market}) exceeds cap ({MAX_ACTIVE_ORDERS_PER_MARKET}) for batch={size}, markets={market_count}, partitions={}",
+            part_specs.len()
         );
         Ok(())
+    }
+
+    /// Capacity validation helper for uniform or legacy scaled configurations.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn validate_scaled(
+        size: usize,
+        market_count: usize,
+        partitions: usize,
+        cancel_delay: usize,
+    ) -> Result<()> {
+        ensure!(partitions > 0, "partition count must be > 0");
+        let specs = market_specs(market_count)?;
+        let part_specs = assign_partition_specs(&specs, partitions);
+        let makers_per_part = (MAKERS / partitions).max(if cancel_delay > 0 { 4 } else { 3 });
+        let part_makers = vec![makers_per_part; partitions];
+        let part_delays = vec![cancel_delay; partitions];
+        Self::validate_partitioned(size, market_count, &part_specs, &part_makers, &part_delays)
     }
 
     /// Legacy constructor (3 markets, 400 senders, DXA2, `cancel_delay == 0`).
@@ -344,6 +524,13 @@ impl RollingBook {
     ) -> Result<Self> {
         ensure!(config.batch_size > 0, "batch size must be > 0");
         ensure!(!specs.is_empty(), "at least one spot market is required");
+        if config.wire == OrderBookWire::Dxa3 {
+            ensure!(
+                specs.len() <= DXA3_MAX_MARKETS,
+                "DXA3 wire supports at most {DXA3_MAX_MARKETS} markets per batch, got {}",
+                specs.len()
+            );
+        }
         ensure!(
             actors.makers.len() >= 3 && !actors.takers.is_empty(),
             "rolling order book partition needs at least 3 makers and 1 taker, got {} makers and {} takers",
@@ -360,7 +547,7 @@ impl RollingBook {
         );
         let (active_makers, deep_makers, cancel_delay) =
             if config.cancel_delay > 0 && actors.makers.len() >= 4 {
-                let deep_count = (actors.makers.len() / 3).max(2);
+                let deep_count = deep_maker_count(actors.makers.len());
                 let active_count = actors.makers.len() - deep_count;
                 let active = actors.makers[..active_count].to_vec();
                 let deep = actors.makers[active_count..].to_vec();
@@ -414,10 +601,7 @@ impl RollingBook {
         let tagged_cycle = (u64::from(self.partition_id) << 48) | (cycle & 0x0000_FFFF_FFFF_FFFF);
         raw[16..24].copy_from_slice(&tagged_cycle.to_be_bytes());
         raw[24..].copy_from_slice(&(lane as u64).to_be_bytes());
-        // Nonzero compact 64-bit client order ID unique per (owner, run epoch, cycle, lane).
-        let compact = ((init_nonce & 0xFFFF) << 48)
-            | ((cycle & 0xFFFF_FFFF) << 16)
-            | (((lane as u64) + 1) & 0xFFFF);
+        let compact = compact_client_id(init_nonce, self.partition_id, cycle, lane);
         (B256::from(raw), compact)
     }
 
@@ -440,7 +624,8 @@ impl RollingBook {
         method: TransactionType,
         sender: Address,
     ) -> EvmTxDescriptor {
-        let (input, gas_limit) = encode_batch_wire(actions, self.wire);
+        let (input, gas_limit) =
+            encode_batch_wire(actions, self.wire).expect("pre-validated rolling batch invariants");
         descriptor(sender, input, gas_limit, method)
     }
 
@@ -498,6 +683,7 @@ impl RollingBook {
                     take: false,
                     post_only: true,
                     tif: 0,
+                    expiry: None,
                     max_fills: 0,
                     pricing_v1,
                     client_id: None,
@@ -512,6 +698,7 @@ impl RollingBook {
                 take: false,
                 post_only: true,
                 tif: 0,
+                expiry: None,
                 max_fills: 0,
                 pricing_v1,
                 client_id: Some(client_id),
@@ -530,6 +717,7 @@ impl RollingBook {
                 take: true,
                 post_only: false,
                 tif: 3, // FOK
+                expiry: None,
                 max_fills: TAKER_LOTS as u16,
                 pricing_v1,
                 client_id: None,
@@ -592,6 +780,7 @@ impl RollingBook {
                 take: false,
                 post_only: true,
                 tif: 0,
+                expiry: None,
                 max_fills: 0,
                 pricing_v1,
                 client_id: None,
@@ -605,6 +794,7 @@ impl RollingBook {
                 take: false,
                 post_only: true,
                 tif: 0,
+                expiry: None,
                 max_fills: 0,
                 pricing_v1,
                 client_id: None,
@@ -618,6 +808,7 @@ impl RollingBook {
                 take: false,
                 post_only: true,
                 tif: 0,
+                expiry: None,
                 max_fills: 0,
                 pricing_v1,
                 client_id: Some(client_id),
@@ -631,6 +822,7 @@ impl RollingBook {
                 take: true,
                 post_only: false,
                 tif: 3, // FOK
+                expiry: None,
                 max_fills: TAKER_LOTS as u16,
                 pricing_v1,
                 client_id: None,
@@ -719,6 +911,7 @@ impl RollingBook {
                 take: false,
                 post_only: true,
                 tif: 0,
+                expiry: None,
                 max_fills: 0,
                 pricing_v1,
                 client_id: None,
@@ -732,6 +925,7 @@ impl RollingBook {
                 take: false,
                 post_only: true,
                 tif: 0,
+                expiry: None,
                 max_fills: 0,
                 pricing_v1,
                 client_id: None,
@@ -745,6 +939,7 @@ impl RollingBook {
                 take: true,
                 post_only: false,
                 tif: 3,
+                expiry: None,
                 max_fills: TAKER_LOTS as u16,
                 pricing_v1,
                 client_id: None,
@@ -998,6 +1193,7 @@ pub(crate) fn encode_seed_v1_place(
         take: false,
         post_only: true,
         tif: 0,
+        expiry: None,
         max_fills: 0,
         pricing_v1: spec.is_pricing_v1(),
         client_id: None,
@@ -1022,6 +1218,7 @@ pub(crate) fn encode_seed_v2_batch(
             take: false,
             post_only: true,
             tif: 0,
+            expiry: None,
             max_fills: 0,
             pricing_v1: spec.is_pricing_v1(),
             client_id: None,
@@ -1105,6 +1302,7 @@ impl Action {
                     take,
                     post_only,
                     tif,
+                    expiry: None,
                     max_fills,
                     pricing_v1: false,
                     client_id,
@@ -1533,8 +1731,9 @@ mod tests {
                         );
                         total_cancels += 1;
                     }
-                    DecodedDxa3Action::CancelByOrderId { .. } => {
-                        panic!("rolling book uses CancelByClientOrderId");
+                    DecodedDxa3Action::CancelByOrderId { .. }
+                    | DecodedDxa3Action::CancelReplace { .. } => {
+                        panic!("rolling book uses Place and CancelByClientOrderId");
                     }
                 }
             }
@@ -1587,5 +1786,181 @@ mod tests {
             let txs = stream.take_chunk(total + 10);
             assert_eq!(txs.len(), total, "exact length for total={total}");
         }
+    }
+
+    #[test]
+    fn compact_client_ids_mix_full_64bit_nonce_entropy_without_collisions() {
+        let mut across_epochs = HashSet::new();
+        for nonce in [
+            0u64,
+            1,
+            65_536,
+            65_537,
+            1 << 32,
+            (1 << 32) + 65_536,
+            1 << 48,
+            u64::MAX,
+        ] {
+            let id = compact_client_id(nonce, 0, 7, 3);
+            assert_ne!(id, 0);
+            assert!(
+                across_epochs.insert(id),
+                "compact client id collided at initial nonce {nonce}"
+            );
+        }
+
+        let mut within_run = HashSet::new();
+        for cycle in 0..200u64 {
+            for lane in 0..128usize {
+                let id = compact_client_id(0x1234_5678_9abc_def0, 5, cycle, lane);
+                assert_ne!(id, 0);
+                assert!(within_run.insert(id));
+            }
+        }
+    }
+
+    #[test]
+    fn planned_rolling_counts_match_emitted_actions_for_all_short_and_long_lengths() {
+        let specs = market_specs(4).unwrap();
+        let addresses: Vec<_> = (0..24).map(|i| derived_address("count-test", i)).collect();
+        let part_actors = actors_scaled(&addresses).unwrap();
+        let nonces: HashMap<_, _> = addresses.into_iter().map(|a| (a, 5)).collect();
+
+        for delay in [0usize, 1, 2, 4] {
+            for total in 1..=35usize {
+                let book = RollingBook::new_scaled(
+                    part_actors.clone(),
+                    nonces.clone(),
+                    vec![specs[0]],
+                    RollingBookConfig {
+                        batch_size: 2,
+                        wire: OrderBookWire::Dxa3,
+                        cancel_delay: delay,
+                        partition_id: 0,
+                    },
+                )
+                .unwrap();
+                let actual_delay = book.cancel_delay();
+                let expected = planned_rolling_tx_counts(total, actual_delay);
+                assert_eq!(expected.total(), total);
+
+                let mut stream = book.into_stream(total);
+                let txs = stream.take_chunk(total + 5);
+                assert_eq!(txs.len(), total);
+
+                let mut place_txs = 0usize;
+                let mut cancel_txs = 0usize;
+                let mut take_txs = 0usize;
+                for tx in txs {
+                    let wire = abi_unwrap_v2(&tx.input).unwrap();
+                    let decoded = decode_dxa3_wire(wire).unwrap();
+                    match decoded.actions[0] {
+                        DecodedDxa3Action::CancelByClientOrderId { .. } => cancel_txs += 1,
+                        DecodedDxa3Action::Place { .. } => {
+                            if tx.method == TransactionType::SpotBatchTake {
+                                take_txs += 1;
+                            } else {
+                                place_txs += 1;
+                            }
+                        }
+                        other => panic!("unexpected action {other:?}"),
+                    }
+                }
+                assert_eq!(
+                    PlannedRollingCounts {
+                        place_txs,
+                        cancel_txs,
+                        take_txs,
+                    },
+                    expected,
+                    "mismatch for delay={delay}, total={total}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_three_markets_keep_40_35_25_distribution_and_honest_capacity_bounds() {
+        let specs = market_specs(3).unwrap();
+        let ids: Vec<B256> = specs.iter().map(MarketSpec::market_id).collect();
+        for partitions in [1usize, 2, 3, 8] {
+            let assigned = assign_partition_specs(&specs, partitions);
+            assert_eq!(assigned.len(), partitions);
+            assert_eq!(max_partitions_per_market(&assigned), partitions);
+            // Weighted 3-market assignment preserves all 3 weighted markets on every partition.
+            let addresses: Vec<_> = (0..400).map(|i| derived_address("w3", i)).collect();
+            let all_actors = actors_scaled(&addresses).unwrap();
+            let nonces: HashMap<_, _> = addresses.into_iter().map(|a| (a, 0)).collect();
+            let mut counts = [0usize; 3];
+            for (p, p_specs) in assigned.iter().enumerate() {
+                let p_makers: Vec<_> = all_actors
+                    .makers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % partitions == p)
+                    .map(|(_, &a)| a)
+                    .collect();
+                let p_takers: Vec<_> = all_actors
+                    .takers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % partitions == p)
+                    .map(|(_, &a)| a)
+                    .collect();
+                let p_actors = Actors {
+                    general: vec![],
+                    makers: p_makers,
+                    takers: p_takers,
+                    recipients: vec![],
+                    spenders: vec![],
+                };
+                let mut book = RollingBook::new_scaled(
+                    p_actors,
+                    nonces.clone(),
+                    p_specs.clone(),
+                    RollingBookConfig {
+                        batch_size: 4,
+                        wire: OrderBookWire::Dxa3,
+                        cancel_delay: 4,
+                        partition_id: p as u16,
+                    },
+                )
+                .unwrap();
+                for _ in 0..200 {
+                    let tx = &book.next_cycle(false)[0];
+                    let decoded = decode_dxa3_wire(abi_unwrap_v2(&tx.input).unwrap()).unwrap();
+                    for action in decoded.actions {
+                        if let DecodedDxa3Action::Place { market_idx, .. } = action {
+                            let m = decoded.market_table[usize::from(market_idx)];
+                            let pos = ids.iter().position(|&id| id == m).unwrap();
+                            counts[pos] += 1;
+                        }
+                    }
+                }
+            }
+            let total: usize = counts.iter().sum();
+            let shares: Vec<f64> = counts.iter().map(|&c| c as f64 / total as f64).collect();
+            assert!(
+                (shares[0] - 0.40).abs() < 0.05
+                    && (shares[1] - 0.35).abs() < 0.05
+                    && (shares[2] - 0.25).abs() < 0.05,
+                "partitions={partitions} drifted from 40/35/25: shares={shares:?}"
+            );
+        }
+
+        // Overloaded weighted 3-market run with 8 partitions, 320 makers, batch=128 MUST be rejected:
+        // 2*256 + 320*128 = 41,472 > 32,768.
+        let part_specs = assign_partition_specs(&specs, 8);
+        let part_makers = vec![40usize; 8];
+        let part_delays = vec![4usize; 8];
+        assert!(
+            RollingBook::validate_partitioned(128, 3, &part_specs, &part_makers, &part_delays)
+                .is_err()
+        );
+        // Same 8 partitions with batch=64 fits cleanly (2*128 + 320*64 = 20,736 <= 32,768).
+        assert!(
+            RollingBook::validate_partitioned(64, 3, &part_specs, &part_makers, &part_delays)
+                .is_ok()
+        );
     }
 }

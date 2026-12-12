@@ -3,6 +3,7 @@
 //! transaction move together.
 use crate::types::SignedTxWithMetadata;
 use anyhow::{Context, Result, ensure};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 type Chunk = Vec<SignedTxWithMetadata>;
@@ -46,6 +47,21 @@ pub(super) fn partition_tx_count(
         .saturating_add(extra)
 }
 
+fn strided_global_index(
+    local: u32,
+    worker_idx: u32,
+    worker_count: u32,
+    batch_group: u32,
+) -> Option<u32> {
+    let batch_num = local / batch_group;
+    let in_batch = local % batch_group;
+    batch_num
+        .checked_mul(worker_count)?
+        .checked_add(worker_idx)?
+        .checked_mul(batch_group)?
+        .checked_add(in_batch)
+}
+
 pub(super) struct SignedPool {
     inner: ScheduleIndex,
 }
@@ -74,7 +90,7 @@ impl SignedPool {
         }
     }
 
-    /// Keep bounded signed chunks queued in a background thread. Dropping the
+    /// Keep bounded signed chunks queued in a background task. Dropping the
     /// receiver stops the producer on early exit.
     #[allow(dead_code)]
     pub(super) async fn rolling(
@@ -86,46 +102,91 @@ impl SignedPool {
     }
 
     /// Per-partition rolling signer with deterministic global schedule indices and
-    /// bounded lookahead buffering (`4` chunks) so workers never stall on chunk boundaries.
-    pub(super) async fn rolling_strided(
+    /// bounded lookahead buffering (`4` chunks).
+    ///
+    /// Signs the initial chunk in a single short `spawn_blocking` call, then runs an
+    /// async refill task that awaits channel capacity (`sender.reserve().await`) BEFORE
+    /// entering `spawn_blocking` per chunk so no blocking thread is ever held while
+    /// waiting on a consumer — preventing blocking-pool exhaustion and deadlocks at
+    /// arbitrary partition counts.
+    pub(super) async fn rolling_strided<F>(
         total: usize,
         chunk_size: usize,
         worker_idx: u32,
         worker_count: u32,
         batch_group: u32,
-        mut sign: impl FnMut(usize) -> Result<Chunk> + Send + 'static,
-    ) -> Result<Self> {
+        sign: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(usize) -> Result<Chunk> + Send + 'static,
+    {
         ensure!(chunk_size > 0 && total > 0, "empty order-book schedule");
         ensure!(
             worker_count > 0 && worker_idx < worker_count && batch_group > 0,
             "invalid worker partition schedule"
         );
-        let (sender, mut queued) = mpsc::channel(4);
-        tokio::task::spawn_blocking(move || {
-            for start in (0..total).step_by(chunk_size) {
-                if sender.is_closed() {
-                    break;
+        let first_count = total.min(chunk_size);
+        let (first, sign) = tokio::task::spawn_blocking(move || -> Result<(Chunk, F)> {
+            let mut sign = sign;
+            let chunk = sign(first_count)?;
+            ensure!(
+                chunk.len() == first_count,
+                "incomplete order-book signing chunk"
+            );
+            Ok((chunk, sign))
+        })
+        .await
+        .context("order-book signer task panicked")??;
+
+        let queued = if first_count < total {
+            let (sender, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let mut produced = first_count;
+                let mut sign_opt = Some(sign);
+                while produced < total {
+                    // Hold zero blocking threads while waiting for consumer headroom.
+                    let Ok(permit) = sender.reserve().await else {
+                        break;
+                    };
+                    let count = (total - produced).min(chunk_size);
+                    let mut f = sign_opt.take().expect("signer available");
+                    let signed = tokio::task::spawn_blocking(move || {
+                        let res = f(count).and_then(|chunk| {
+                            ensure!(chunk.len() == count, "incomplete order-book signing chunk");
+                            Ok(chunk)
+                        });
+                        (res, f)
+                    })
+                    .await;
+                    match signed {
+                        Ok((Ok(chunk), f)) => {
+                            sign_opt = Some(f);
+                            produced += count;
+                            permit.send(Ok(chunk));
+                        }
+                        Ok((Err(err), _)) => {
+                            permit.send(Err(err));
+                            break;
+                        }
+                        Err(join_err) => {
+                            permit.send(Err(anyhow::anyhow!(
+                                "order-book signer task panicked: {join_err}"
+                            )));
+                            break;
+                        }
+                    }
                 }
-                let count = (total - start).min(chunk_size);
-                let chunk = sign(count).and_then(|chunk| {
-                    ensure!(chunk.len() == count, "incomplete order-book signing chunk");
-                    Ok(chunk)
-                });
-                let failed = chunk.is_err();
-                if sender.blocking_send(chunk).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        let first = queued
-            .recv()
-            .await
-            .context("signer stopped before first chunk")??;
+            });
+            Some(rx)
+        } else {
+            None
+        };
+
         Ok(Self {
             inner: ScheduleIndex::Strided {
                 remaining: total,
                 current: first.into_iter(),
-                queued: Some(queued),
+                queued,
                 local_idx: 0,
                 worker_idx,
                 worker_count,
@@ -158,14 +219,9 @@ impl SignedPool {
                         .into_iter();
                 }
                 let local = *local_idx;
-                let batch_num = local / *batch_group;
-                let in_batch = local % *batch_group;
-                let global_idx = batch_num
-                    .checked_mul(*worker_count)
-                    .and_then(|v| v.checked_add(*worker_idx))
-                    .and_then(|v| v.checked_mul(*batch_group))
-                    .and_then(|v| v.checked_add(in_batch))
-                    .context("schedule index overflow")?;
+                let global_idx =
+                    strided_global_index(local, *worker_idx, *worker_count, *batch_group)
+                        .context("schedule index overflow")?;
                 *local_idx = local.checked_add(1).context("schedule index overflow")?;
                 *remaining -= 1;
                 Ok(Some((
@@ -190,6 +246,56 @@ impl SignedPool {
             }
         }
         Ok(batch)
+    }
+
+    /// Count how many unconsumed scheduled transactions in this pool still fall
+    /// strictly inside `duration` at `target_tps` without blocking on background signing.
+    pub(super) fn remaining_in_window(
+        &self,
+        duration: Duration,
+        target_tps: f64,
+        offset_fn: fn(u32, f64) -> Duration,
+    ) -> u32 {
+        match &self.inner {
+            ScheduleIndex::Explicit(iter) => iter
+                .as_slice()
+                .iter()
+                .take_while(|(idx, _)| offset_fn(*idx, target_tps) < duration)
+                .count()
+                .min(u32::MAX as usize) as u32,
+            ScheduleIndex::Strided {
+                local_idx,
+                worker_idx,
+                worker_count,
+                batch_group,
+                remaining,
+                ..
+            } => {
+                if *remaining == 0 {
+                    return 0;
+                }
+                // `strided_global_index` is strictly monotonic in `local`, so binary search
+                // finds the exact count of remaining items with `offset < duration` in O(log N).
+                let start = *local_idx as usize;
+                let mut lo = 0usize;
+                let mut hi = *remaining;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let in_window = u32::try_from(start + mid)
+                        .ok()
+                        .and_then(|local| {
+                            strided_global_index(local, *worker_idx, *worker_count, *batch_group)
+                        })
+                        .is_some_and(|global| offset_fn(global, target_tps) < duration);
+                    if in_window {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo.min(u32::MAX as usize) as u32
+            }
+        }
     }
 }
 
@@ -282,5 +388,41 @@ mod tests {
                 (0..total as u32).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn high_partition_count_does_not_deadlock_small_tokio_blocking_pool() {
+        // Deliberately constrain Tokio's blocking pool to 2 threads while creating
+        // 32 multi-chunk rolling partitions concurrently. Long-lived blocking loops
+        // parked on `blocking_send` would immediately deadlock here.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let fut = async {
+                let mut init = Vec::new();
+                for w in 0..32u32 {
+                    init.push(SignedPool::rolling_strided(40, 4, w, 32, 4, |n| {
+                        Ok((0..n).map(|i| tx(i as u64)).collect())
+                    }));
+                }
+                let mut pools = futures::future::try_join_all(init).await.unwrap();
+                assert_eq!(pools.len(), 32);
+                for pool in &mut pools {
+                    let mut count = 0usize;
+                    while pool.next().await.unwrap().is_some() {
+                        count += 1;
+                    }
+                    assert_eq!(count, 40);
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .expect("32 partitions must complete without deadlocking 2 blocking threads");
+        });
     }
 }

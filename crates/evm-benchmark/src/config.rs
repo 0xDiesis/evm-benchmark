@@ -31,6 +31,9 @@ impl FromStr for SubmissionMethod {
     }
 }
 
+/// Maximum transactions packed into one JSON-RPC batch POST in sustained mode.
+pub const MAX_RPC_BATCH_SIZE: u32 = 256;
+
 #[derive(Parser, Debug, Clone)]
 #[command(name = "evm-benchmark")]
 #[command(about = "EVM load testing harness — chain-agnostic, works with any EVM-compatible chain")]
@@ -260,8 +263,11 @@ impl Args {
         if self.batch_size == 0 {
             anyhow::bail!("--batch-size must be greater than 0");
         }
-        if self.rpc_batch_size == 0 {
-            anyhow::bail!("--rpc-batch-size must be greater than 0");
+        if self.rpc_batch_size == 0 || self.rpc_batch_size > MAX_RPC_BATCH_SIZE {
+            anyhow::bail!(
+                "--rpc-batch-size must be between 1 and {}",
+                MAX_RPC_BATCH_SIZE
+            );
         }
         if self.orderbook_markets == 0
             || self.orderbook_markets > crate::generators::orderbook::MAX_MARKETS
@@ -325,6 +331,16 @@ impl Args {
             anyhow::bail!(
                 "--orderbook-wire {} requires --mix orderbook-batch",
                 orderbook_wire.as_str()
+            );
+        }
+        if orderbook_wire == OrderBookWire::Dxa3
+            && usize::from(self.orderbook_markets)
+                > crate::generators::orderbook_wire::DXA3_MAX_MARKETS
+        {
+            anyhow::bail!(
+                "--orderbook-markets ({}) exceeds DXA3 market table cap ({}) when using --orderbook-wire dxa3",
+                self.orderbook_markets,
+                crate::generators::orderbook_wire::DXA3_MAX_MARKETS
             );
         }
         let rpc_urls: Result<Vec<Url>, _> = self
@@ -805,7 +821,18 @@ mod tests {
                 .into_config()
                 .unwrap_err()
                 .to_string()
-                .contains("--rpc-batch-size must be greater than 0")
+                .contains("--rpc-batch-size must be between 1 and")
+        );
+
+        let mut huge_rpc_batch = make_args("http://localhost:8545", "http");
+        huge_rpc_batch.rpc_batch_size = MAX_RPC_BATCH_SIZE + 1;
+        assert!(huge_rpc_batch.into_config().is_err());
+
+        let mut max_rpc_batch = make_args("http://localhost:8545", "http");
+        max_rpc_batch.rpc_batch_size = MAX_RPC_BATCH_SIZE;
+        assert_eq!(
+            max_rpc_batch.into_config().unwrap().rpc_batch_size,
+            MAX_RPC_BATCH_SIZE
         );
 
         let mut bad_wire_mix = make_args("http://localhost:8545", "http");
@@ -815,5 +842,27 @@ mod tests {
         let mut bad_markets_mix = make_args("http://localhost:8545", "http");
         bad_markets_mix.orderbook_markets = 16;
         assert!(bad_markets_mix.into_config().is_err());
+
+        // DXA3 enforces canonical 64-market cap upfront; DXA2 supports up to 256.
+        let mut dxa3_too_many_markets = Args::try_parse_from([
+            "evm-benchmark",
+            "--test",
+            "evm",
+            "--execution",
+            "sustained",
+            "--mix",
+            "orderbook-batch",
+            "--orderbook-markets",
+            "65",
+            "--orderbook-wire",
+            "dxa3",
+        ])
+        .unwrap();
+        assert!(dxa3_too_many_markets.clone().into_config().is_err());
+        dxa3_too_many_markets.orderbook_markets = 64;
+        assert!(dxa3_too_many_markets.clone().into_config().is_ok());
+        dxa3_too_many_markets.orderbook_markets = 65;
+        dxa3_too_many_markets.orderbook_wire = "dxa2".into();
+        assert!(dxa3_too_many_markets.into_config().is_ok());
     }
 }

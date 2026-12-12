@@ -347,6 +347,10 @@ pub struct WindowEntry {
     pub latency_p50: u64,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SustainedResult {
     #[serde(default)]
@@ -358,6 +362,15 @@ pub struct SustainedResult {
     pub confirmed: u32,
     pub pending: u32,
     pub errors: u32,
+    /// Transactions rejected explicitly due to a full transaction pool.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pool_full_errors: u32,
+    /// Transactions with ambiguous transport outcomes (mid-flight disconnect or in-flight deadline).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ambiguous_errors: u32,
+    /// Scheduled in-window transactions aborted or left unsent when the measurement deadline expired.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub deadline_aborted: u32,
     #[serde(flatten)]
     pub outcomes: TxOutcomeCounts,
     #[serde(default)]
@@ -637,6 +650,9 @@ mod tests {
             accepted: 500,
             confirmed: 480,
             pending: 20,
+            pool_full_errors: 0,
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
             outcomes: Default::default(),
             errors: 3,
             valid: false,
@@ -960,6 +976,9 @@ mod tests {
             accepted: 1000,
             confirmed: 990,
             pending: 10,
+            pool_full_errors: 1,
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
             outcomes: Default::default(),
             errors: 1,
             valid: false,

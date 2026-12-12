@@ -148,6 +148,11 @@ impl WsSubmitter {
             hashes,
             accepted_txs,
             pool_full_txs: vec![],
+            failed_senders: vec![],
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
+            dispatched_at: None,
+            dispatched_wall: None,
             error_summaries: merge_submission_error_summaries(error_summaries),
         })
     }
@@ -214,6 +219,11 @@ impl WsSubmitter {
             hashes,
             accepted_txs,
             pool_full_txs: vec![],
+            failed_senders: vec![],
+            ambiguous_errors: 0,
+            deadline_aborted: 0,
+            dispatched_at: None,
+            dispatched_wall: None,
             error_summaries: merge_submission_error_summaries(error_summaries),
         })
     }

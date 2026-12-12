@@ -1,4 +1,6 @@
-use crate::submission::rpc::{RpcSubmitter, SubmissionResult};
+use crate::submission::rpc::{
+    RpcBatchFailure, RpcFailureKind, RpcSubmitter, SubmissionResult, SubmitError,
+};
 use crate::types::SignedTxWithMetadata;
 use anyhow::Result;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -115,9 +117,15 @@ impl RpcDispatcher {
     }
 
     /// Submit batch with round-robin across healthy endpoints and automatic failover
-    pub async fn submit_batch(
+    pub async fn submit_batch(&self, txs: Vec<SignedTxWithMetadata>) -> Result<SubmissionResult> {
+        self.submit_batch_with_deadline(txs, None).await
+    }
+
+    /// Submit batch with round-robin failover bounded by an optional measurement deadline.
+    pub async fn submit_batch_with_deadline(
         &self,
         mut txs: Vec<SignedTxWithMetadata>,
+        deadline: Option<Instant>,
     ) -> Result<SubmissionResult> {
         // Get initial state without holding lock
         let (current_idx, endpoints_len) = {
@@ -143,6 +151,12 @@ impl RpcDispatcher {
 
         // Try endpoints starting from current index
         loop {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(anyhow::Error::new(SubmitError::DeadlineExceeded {
+                    in_flight: false,
+                    count: txs.len() as u32,
+                }));
+            }
             let idx = (current_idx + attempts) % endpoints_len;
 
             // Check if endpoint is healthy (minimal lock scope)
@@ -158,7 +172,10 @@ impl RpcDispatcher {
             }
 
             // Attempt submission without cloning payloads on the happy path
-            match self.submitters[idx].submit_batch_or_return(txs).await {
+            match self.submitters[idx]
+                .submit_batch_or_return_with_deadline(txs, deadline)
+                .await
+            {
                 Ok(result) => {
                     // Record success and advance index for next call
                     {
@@ -175,7 +192,11 @@ impl RpcDispatcher {
                     }
                     return Ok(result);
                 }
-                Err((e, returned_txs)) => {
+                Err(RpcBatchFailure {
+                    kind: RpcFailureKind::EndpointFailure,
+                    error,
+                    txs: returned_txs,
+                }) => {
                     txs = returned_txs;
                     // Record failure and try next endpoint
                     {
@@ -187,7 +208,7 @@ impl RpcDispatcher {
 
                         warn!(
                             endpoint = url,
-                            error = %e,
+                            error = %error,
                             degraded = is_degraded,
                             "Submission failed, attempting next endpoint"
                         );
@@ -195,8 +216,37 @@ impl RpcDispatcher {
 
                     attempts += 1;
                     if attempts >= max_attempts {
-                        anyhow::bail!("All RPC endpoints failed. Last error: {}", e);
+                        anyhow::bail!("All RPC endpoints failed. Last error: {}", error);
                     }
+                }
+                Err(RpcBatchFailure {
+                    kind: RpcFailureKind::AmbiguousTransport,
+                    error,
+                    ..
+                }) => {
+                    // Endpoint failed after the request may have reached it; mark endpoint
+                    // failed and surface ambiguous error without blindly re-transmitting.
+                    {
+                        let mut endpoints = self.endpoints.lock().unwrap();
+                        endpoints[idx].record_failure();
+                        let url = endpoints[idx].url.to_string();
+                        let is_degraded = endpoints[idx].is_degraded;
+                        warn!(
+                            endpoint = url,
+                            error = %error,
+                            degraded = is_degraded,
+                            "Ambiguous transport failure; halting failover for this batch"
+                        );
+                    }
+                    return Err(error);
+                }
+                Err(RpcBatchFailure {
+                    kind: RpcFailureKind::DeadlineExceeded { .. },
+                    error,
+                    ..
+                }) => {
+                    // Never fail over or transmit again once the measurement deadline expired.
+                    return Err(error);
                 }
             }
         }
@@ -215,6 +265,15 @@ impl RpcDispatcher {
     /// Submit a single transaction via round-robin dispatcher
     pub async fn submit_single(&self, tx: SignedTxWithMetadata) -> Result<SubmissionResult> {
         self.submit_batch(vec![tx]).await
+    }
+
+    /// Submit a single transaction bounded by an optional measurement deadline.
+    pub async fn submit_single_with_deadline(
+        &self,
+        tx: SignedTxWithMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<SubmissionResult> {
+        self.submit_batch_with_deadline(vec![tx], deadline).await
     }
 
     /// Warm up all endpoints
@@ -609,5 +668,117 @@ mod tests {
         assert!(health.is_healthy());
         assert_eq!(health.consecutive_failures, 0);
         assert!(!health.is_degraded);
+    }
+
+    #[tokio::test]
+    async fn test_failover_on_real_http_503_and_non_array_errors() {
+        let failing_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("service unavailable"))
+            .mount(&failing_server)
+            .await;
+
+        let healthy_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"jsonrpc": "2.0", "id": 0, "result": "0x1234"}
+            ])))
+            .mount(&healthy_server)
+            .await;
+
+        let urls = vec![
+            Url::parse(&failing_server.uri()).unwrap(),
+            Url::parse(&healthy_server.uri()).unwrap(),
+        ];
+        let dispatcher = RpcDispatcher::with_retry_profile(urls, 10, "off").unwrap();
+
+        let result = dispatcher
+            .submit_batch(vec![make_test_tx(0)])
+            .await
+            .expect("must fail over from HTTP 503 endpoint to healthy endpoint");
+        assert_eq!(result.submitted, 1);
+        assert_eq!(result.hashes, vec!["0x1234"]);
+
+        let status = dispatcher.get_endpoint_status();
+        assert_eq!(
+            status[0].2, 1,
+            "failing endpoint must have failure recorded"
+        );
+        assert_eq!(status[1].2, 0, "healthy endpoint must remain healthy");
+    }
+
+    #[tokio::test]
+    async fn test_failover_on_connection_refused() {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let healthy_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"jsonrpc": "2.0", "id": 0, "result": "0xabcd"}
+            ])))
+            .mount(&healthy_server)
+            .await;
+
+        let urls = vec![
+            Url::parse(&format!("http://{dead_addr}")).unwrap(),
+            Url::parse(&healthy_server.uri()).unwrap(),
+        ];
+        let dispatcher = RpcDispatcher::with_retry_profile(urls, 10, "off").unwrap();
+        let result = dispatcher
+            .submit_batch(vec![make_test_tx(0)])
+            .await
+            .expect("must fail over from closed port to healthy endpoint");
+        assert_eq!(result.submitted, 1);
+        assert_eq!(dispatcher.get_endpoint_status()[0].2, 1);
+    }
+
+    #[tokio::test]
+    async fn test_ambiguous_midflight_drop_records_failure_without_blind_failover() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drop_server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            // Read request bytes then drop socket abruptly without replying.
+            let _ = stream.read(&mut buf).await;
+            drop(stream);
+        });
+
+        let backup_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"jsonrpc": "2.0", "id": 0, "result": "0x9999"}
+            ])))
+            .mount(&backup_server)
+            .await;
+
+        let urls = vec![
+            Url::parse(&format!("http://{addr}")).unwrap(),
+            Url::parse(&backup_server.uri()).unwrap(),
+        ];
+        let dispatcher = RpcDispatcher::with_retry_profile(urls, 10, "off").unwrap();
+        let err = dispatcher
+            .submit_batch(vec![make_test_tx(0)])
+            .await
+            .err()
+            .expect("mid-flight disconnect must surface ambiguous transport error");
+        drop_server.await.unwrap();
+
+        assert!(
+            matches!(
+                err.downcast_ref::<SubmitError>(),
+                Some(SubmitError::AmbiguousTransport { count: 1, .. })
+            ),
+            "expected AmbiguousTransport, got {err:?}"
+        );
+        assert_eq!(dispatcher.get_endpoint_status()[0].2, 1);
+        assert!(
+            backup_server.received_requests().await.unwrap().is_empty(),
+            "ambiguous mid-flight request must not blindly double-submit to backup endpoint"
+        );
     }
 }
