@@ -416,3 +416,5 @@ load.
 The `.work-in-progress/performance-20261113` speed-measurement scripts are deprecated, to be
 deleted once parity is confirmed. Its functional fleet scripts stay until this repository or
 node e2e covers them; the list is in that directory's `DEPRECATED.md`.
+
+Check worker headroom and timer resolution before attributing saturation to the chain. Larger batches alone cannot increase sustained worker concurrency. Compare [accepted and finalized rates](../crates/evm-benchmark/src/metrics.rs) over the same active window.

@@ -511,8 +511,6 @@ Environment variables: `BENCH_KEY` (comma-separated private keys), `BENCH_TX_CAC
 ## Further Reading
 
 - [Comparability and methodology](docs/diesis-methodology.md)
-- [docs/evm-benchmark.md](docs/evm-benchmark.md) — measurement boundaries
-- [docs/evm-benchmark-features.md](docs/evm-benchmark-features.md) — sustained pacing limits
 - [bench-targets/network-topology/README.md](bench-targets/network-topology/README.md) — geo-latency simulation guide
 
 ### Foundry executable
