@@ -508,54 +508,11 @@ RUSTC_WRAPPER=sccache cargo run -p evm-benchmark --release -- \
 
 Environment variables: `BENCH_KEY` (comma-separated private keys), `BENCH_TX_CACHE_DIR` (cache API directory), `BENCH_EVM_TOKENS` / `BENCH_EVM_PAIRS` / `BENCH_EVM_NFTS` (comma-separated contract addresses for EVM mode).
 
-## Repository Layout
-
-```
-.
-├── Makefile                       # All benchmark targets
-├── bench-targets/
-│   ├── scripts/                   # Orchestration scripts
-│   │   ├── lib.sh                 # Chain registry, shared functions
-│   │   ├── bench.sh               # Single run orchestrator
-│   │   ├── cargo-env.sh           # Shared Rust cache and target routing
-│   │   ├── compare.sh             # Multi-chain comparison
-│   │   ├── sweep.sh               # Parameter sweep orchestrator
-│   │   ├── sweep-profiles.sh      # Sweep profile definitions
-│   │   ├── results.sh             # Results listing and lookup
-│   │   └── meta.sh                # Metadata collection
-│   ├── chains/                    # Per-chain configs (Makefile, docker-compose, run-bench.sh)
-│   │   ├── diesis/
-│   │   ├── sonic/
-│   │   ├── sei/
-│   │   ├── avalanche/
-│   │   ├── berachain/
-│   │   ├── bsc/
-│   │   └── cosmos/
-│   ├── network-topology/          # Geo-latency simulation (TC pairwise + Pumba chaos)
-│   └── results/                   # Generated output (gitignored)
-├── crates/
-│   └── evm-benchmark/             # Rust CLI benchmark harness
-│       ├── src/
-│       │   ├── modes/             # burst.rs, sustained.rs, ceiling.rs
-│       │   ├── submission/        # RPC dispatch, block tracking
-│       │   ├── signing/           # Parallel batch signing
-│       │   ├── generators/        # Transaction generators (transfer, EVM mix)
-│       │   ├── analytics/         # Bottleneck detection, recommendations
-│       │   ├── reporting/         # JSON, HTML, ASCII, Markdown reports
-│       │   └── setup.rs           # Bench-target download from GitHub
-│       ├── tests/                 # E2E and integration tests
-│       └── benches/               # Criterion micro-benchmarks
-├── npm/
-│   └── evm-benchmark/             # npm package (@0xdiesis/evm-benchmark)
-└── docs/
-    ├── evm-benchmark.md           # Architecture notes
-    └── evm-benchmark-features.md  # Detailed feature reference
-```
-
 ## Further Reading
 
-- [docs/evm-benchmark.md](docs/evm-benchmark.md) — architecture and design notes
-- [docs/evm-benchmark-features.md](docs/evm-benchmark-features.md) — detailed harness capabilities
+- [Comparability and methodology](docs/diesis-methodology.md)
+- [docs/evm-benchmark.md](docs/evm-benchmark.md) — measurement boundaries
+- [docs/evm-benchmark-features.md](docs/evm-benchmark-features.md) — sustained pacing limits
 - [bench-targets/network-topology/README.md](bench-targets/network-topology/README.md) — geo-latency simulation guide
 
 ### Foundry executable
