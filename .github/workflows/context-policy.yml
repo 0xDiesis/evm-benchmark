@@ -1,0 +1,28 @@
+name: Context policy
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  context:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Reject tracked plans, archives and PR captures
+        shell: python
+        run: |
+          import os, re, subprocess
+          from pathlib import Path
+          paths = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          for raw in filter(None, paths):
+              path = os.fsdecode(raw)
+              if re.search(r"(?i)(^|/)(?:plans?|archives?|handoffs?|reviews?|superpowers)/|(^|/)(?:pr[-_]?screenshots?|screenshots?/pr[-_]?\d+)[/._-]", path):
+                  raise SystemExit(f"Keep open work in Coordinate and history in Git: {path!r}")
+              if re.search(r"(?i)(^|/)(?:AGENTS|CLAUDE|SKILL|copilot-instructions)\.md$|\.mdc$|\.cursorrules$|\.instructions\.md$|(^|/)\.(?:cursor/rules|github/instructions)/", path):
+                  file = Path(path)
+                  if file.is_symlink():
+                      continue
+                  text = file.read_text()
+                  if re.search(r"(?i)\b(?:write|maintain|append|update|create|check off|record|add)\b[^.\n]{0,100}\b(?:living plan|plan file|task document|per.pr summar\w*|feature-status\.md|docs/(?:plans|superpowers)/)", text):
+                      raise SystemExit(f"Track pending work in Coordinate: {path!r}")
