@@ -17,8 +17,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const SENDERS: usize = 400;
 pub const MAKERS: usize = 320;
-// Four two-fill takers need 1,792 out of 2,048 signed radix writes.
-pub const DEFAULT_BATCH_SIZE: u16 = 4;
+// A two-lot taker can empty two maker levels and its own. DXA2 bounds
+// price levels by fills and DXA3 uses the same field for both limits.
+// This reserves matcher work only. Receipts still require two actual fills.
+const TAKER_MATCH_BOUND: u16 = TAKER_LOTS as u16 + 1;
+// Three such takers reserve 1,728 of 2,048 signed radix writes.
+pub const DEFAULT_BATCH_SIZE: u16 = 3;
 /// Default market count for order-book mixes (preserves the 3 legacy v0 markets).
 pub const DEFAULT_MARKETS: u16 = MARKETS.len() as u16;
 /// Maximum spot markets supported by the Diesis exchange precompile (`MAX_EXCHANGE_MARKETS`).
@@ -742,7 +746,7 @@ impl RollingBook {
                 post_only: false,
                 tif: 3, // FOK
                 expiry: None,
-                max_fills: TAKER_LOTS as u16,
+                max_fills: TAKER_MATCH_BOUND,
                 pricing_v1,
                 client_id: None,
                 compact_client_id: 0,
@@ -847,7 +851,7 @@ impl RollingBook {
                 post_only: false,
                 tif: 3, // FOK
                 expiry: None,
-                max_fills: TAKER_LOTS as u16,
+                max_fills: TAKER_MATCH_BOUND,
                 pricing_v1,
                 client_id: None,
                 compact_client_id: 0,
@@ -964,7 +968,7 @@ impl RollingBook {
                 post_only: false,
                 tif: 3,
                 expiry: None,
-                max_fills: TAKER_LOTS as u16,
+                max_fills: TAKER_MATCH_BOUND,
                 pricing_v1,
                 client_id: None,
                 compact_client_id: 0,
@@ -1383,7 +1387,13 @@ impl Action {
                 let post_only = rolling && !take;
                 let tif = if rolling && take { 3 } else { 0 };
                 let quantity = if take { TAKER_LOTS } else { MAKER_LOTS };
-                let max_fills = if post_only { 0 } else { quantity as u16 };
+                let max_fills = if take {
+                    TAKER_MATCH_BOUND
+                } else if post_only {
+                    0
+                } else {
+                    MAKER_LOTS as u16
+                };
                 WireAction::Place {
                     market,
                     side,
@@ -1442,7 +1452,7 @@ mod tests {
         "000000000000000000000000000000000000000002000054000000000000000000000000000000021111111111111111",
         "111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222",
         "222222222222222201000098000000000000000000000000000000031111111111111111111111111111111111111111",
-        "111111111111111111111111010000000000000000000000000003de0000000000000002000000000000000000020002",
+        "111111111111111111111111010000000000000000000000000003de0000000000000002000000000000000000030003",
         "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
         "00000000000000000000000000000000",
     );
@@ -1473,7 +1483,7 @@ mod tests {
         ];
         for (actions, wire, precharge) in [
             (&actions[..1], SINGLE_WIRE, 84248),
-            (&actions[..], MIXED_WIRE, 220144),
+            (&actions[..], MIXED_WIRE, 253592),
         ] {
             let expected = alloy_primitives::hex::decode(wire).unwrap();
             let (input, gas) = encode_batch(actions, false);
@@ -1581,6 +1591,8 @@ mod tests {
                         assert_eq!(wire[52], d.input[67]);
                         assert_eq!(&wire[60..68], &d.input[92..100]);
                         assert_eq!(&wire[68..76], &d.input[124..132]);
+                        let bound = if take { 3 } else { 1 };
+                        assert_eq!(&wire[84..88], &[0, bound, 0, bound]);
                     }
                 }
                 offset += usize::from(len);
@@ -1620,7 +1632,7 @@ mod tests {
         let available = |tx: &EvmTxDescriptor| tx.gas_limit - spot_book::intrinsic_gas(&tx.input);
         assert_eq!(available(&place), 50_800);
         assert_eq!(available(&deep), 50_800);
-        assert_eq!(available(&take), 121_272);
+        assert_eq!(available(&take), 156_720);
     }
 
     #[test]
@@ -1633,8 +1645,9 @@ mod tests {
             U256::from(payload_bytes)
         );
         assert!(payload_bytes <= 16_384);
-        let (radix, storage, logs) = (448 * size, 382 * size, 4_448 * size);
+        let (radix, storage, logs) = (576 * size, 499 * size, 6_272 * size);
         assert!(radix <= 2_048 && storage <= 4_096 && logs <= 32_768);
+        assert!(radix + 576 > 2_048);
         assert_eq!(
             take.gas_limit - spot_book::intrinsic_gas(&take.input),
             10_000 + (radix * 50 + storage * 200 + logs * 2) as u64
@@ -1691,7 +1704,8 @@ mod tests {
                 assert_ne!(d[52], t[52]);
                 assert_eq!(&t[54..57], &[3, 0, 0]); // fill-or-kill
                 assert_eq!(level(&t), ACTIVE_LEVELS);
-                assert_eq!(&t[84..88], &[0, 2, 0, 2]);
+                assert_eq!(&t[68..76], &2u64.to_be_bytes());
+                assert_eq!(&t[84..88], &[0, 3, 0, 3]);
             }
         }
         assert_eq!(owners.len(), MAKERS);
@@ -1794,11 +1808,15 @@ mod tests {
                     DecodedDxa3Action::Place {
                         market_idx,
                         client_id,
+                        qty,
+                        max_fills,
                         ..
                     } => {
                         if tx.method == TransactionType::SpotBatchTake {
+                            assert_eq!((qty, max_fills), (2, 3));
                             total_takes += 1;
                         } else {
+                            assert_eq!((qty, max_fills), (1, 0));
                             total_places += 1;
                             if client_id != 0 {
                                 let market = decoded.market_table[usize::from(market_idx)];

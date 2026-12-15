@@ -70,7 +70,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --dev                Use debug build image (faster compile, slower runtime)"
             echo "  --test-mode <mode>   transfer|evm (default: transfer)"
             echo "  --mix <name>         default|judged|orderbook|orderbook-batch|orderbook-batch-seeded (special mixes use 400 senders)"
-            echo "  --orderbook-batch-size <n>  Actions per order-book group (default: 4)"
+            echo "  --orderbook-batch-size <n>  Actions per order-book group (default: 3)"
             echo "  --orderbook-markets <n>     Spot markets for orderbook-batch (default: 3)"
             echo "  --orderbook-wire <fmt>      Order-book wire format: dxa2|dxa3 (default: dxa2)"
             echo "  --rpc-batch-size <n>        Txs per JSON-RPC POST in sustained mode (default: 1)"

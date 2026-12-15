@@ -191,12 +191,12 @@ limits, and the development governance key first among 400 funded senders.
 
 ```bash
 DIESIS_FLEET=external BENCH_WARMUP_SECS=5 bash bench-targets/scripts/bench.sh \
-  --chain diesis --mode sustained --mix orderbook-batch --orderbook-batch-size 4 \
+  --chain diesis --mode sustained --mix orderbook-batch --orderbook-batch-size 3 \
   --tps 5000 --duration 35 --tag spot-v2
 ```
 
-Here `--tps` is the transaction offer. At four actions per transaction, 5,000, 12,500 and
-50,000 TPS offer 20,000, 50,000 and 200,000 actions/s respectively. Use the same batch size
+Here `--tps` is the transaction offer. At three actions per transaction, 5,000 TPS
+offers 15,000 actions/s. Use the same batch size
 and offer on baseline and candidate. The example measures 30 seconds after warmup.
 Use `--orderbook-batch-size 1` for a single-action V2 control. The sender pool, rate
 limits, and the generator's signing capacity can all limit delivery. The capped fleet
@@ -226,12 +226,15 @@ with the observer. The local HTTP sink in `orderbook_throughput` simulates recei
 and measures the signed actions received during the load window. Its rate measures
 the load generator's capacity.
 
-The default batch size of four needs up to 620 DXA2 bytes, four actions or cancels, three
-markets, eight fills, two price levels per taker, 1,792 radix writes, 1,528 storage
-operations, 68 logs and 17,792 log bytes. Eight takers need 3,584 radix writes and 35,584
-log bytes, exceeding profiles capped at 2,048 writes and 32,768 bytes. The transaction
-covers calldata intrinsic gas plus the greater of the batch admission charge and the
-largest individual matcher's gas bound. The harness probes each group with `eth_call`
+A two-lot taker can empty two maker price levels and its own. DXA2 requires
+the fill bound to cover the price-level bound. DXA3 shares one bound for both.
+The generator reserves three units per taker while still requiring two one-lot
+fills for rolling replenishment. The default batch of three V2 takers reserves
+468 payload bytes, 1,728 radix writes, 1,497 storage operations and 18,816 log
+bytes at legacy prices. Four takers would exceed the development profile's
+2,048 radix writes. Compare both arms with the same generator revision.
+The transaction covers calldata intrinsic gas plus the greater of the batch
+admission charge and the largest individual matcher's gas bound. The harness probes each group with `eth_call`
 at its declared gas. The stateless cancel probe expects missing targets. All other probes
 must accept every action. Check activation, signed limits, and balances if preflight fails.
 
@@ -241,9 +244,9 @@ offered action count equal. In the direct arm group size controls sender assignm
 
 ```bash
 DIESIS_FLEET=external bash bench-targets/scripts/bench.sh --chain diesis --mode sustained \
-  --mix orderbook --orderbook-batch-size 4 --tps 20000 --duration 10 --tag spot-direct
+  --mix orderbook --orderbook-batch-size 3 --tps 15000 --duration 10 --tag spot-direct
 DIESIS_FLEET=external bash bench-targets/scripts/bench.sh --chain diesis --mode sustained \
-  --mix orderbook-batch-seeded --orderbook-batch-size 4 --tps 5000 --duration 10 --tag spot-seeded
+  --mix orderbook-batch-seeded --orderbook-batch-size 3 --tps 5000 --duration 10 --tag spot-seeded
 ```
 
 These two controls read canonical cancel IDs from setup receipts. Their finite reserve
