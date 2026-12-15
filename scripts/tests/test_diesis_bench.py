@@ -1084,6 +1084,26 @@ class Fleet(unittest.TestCase):
         with self.assertRaises(SystemExit):
             fleet.aged_project("../x")
 
+    def test_aging_stops_on_confirmed_validator_exit(self):
+        block = dict(containers=["n1", "n2", "n3", "n4"])
+        for state, code in (("exited", 1), ("exited", 0), ("dead", 137)):
+            with mock.patch.object(fleet, "sh") as inspect:
+                inspect.return_value.stdout = f"/n2 running 0\n/n3 {state} {code}\n"
+                with self.assertRaisesRegex(SystemExit, f"n3 {state} with exit code {code}"):
+                    fleet.check_aging_validators(block, [624, None, None, 624])
+                self.assertEqual(inspect.call_args.args[0][-2:], ["n2", "n3"])
+
+    def test_aging_retries_transient_rpc_and_inspect_failures(self):
+        block = dict(containers=["n1", "n2", "n3", "n4"])
+        with mock.patch.object(fleet, "sh") as inspect:
+            fleet.check_aging_validators(block, [10, 10, 10, 10])
+            inspect.assert_not_called()
+            for output in ("/n2 running 0\n", "", "/n2 restarting 1\n"):
+                inspect.return_value.stdout = output
+                fleet.check_aging_validators(block, [10, None, 10, 10])
+            inspect.side_effect = subprocess.TimeoutExpired("docker", 10)
+            fleet.check_aging_validators(block, [10, None, 10, 10])
+
     def test_aging_needs_all_four_pools_on_each_validator(self):
         ports = dict(metrics=[1, 2, 3, 4])
         def metrics(queued=0):

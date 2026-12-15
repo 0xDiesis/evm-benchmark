@@ -808,6 +808,24 @@ def wait_for_aged_chain(block, floor, saved=None, timeout=180):
     raise SystemExit(f"Aged fleet did not drain and finalize: {last}")
 
 
+def check_aging_validators(block, observed):
+    """A terminal exit makes the four-validator checkpoint unreachable. RPC gaps can recover."""
+    missing = [name for name, height in zip(block["containers"], observed) if height is None]
+    if not missing:
+        return
+    try:
+        result = sh(["docker", "inspect", "--type", "container", "--format",
+                     "{{.Name}} {{.State.Status}} {{.State.ExitCode}}", *missing],
+                    check=False, capture=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[1] in ("exited", "dead"):
+            name, state, code = fields
+            raise SystemExit(f"Aging validator {name.lstrip('/')} {state} with exit code {code}")
+
+
 def cmd_age(a):
     if min(a.blocks, a.rate, a.senders, a.max_minutes) <= 0:
         raise SystemExit("Aging height, rate, senders and time limit must be positive")
@@ -859,6 +877,7 @@ def cmd_age(a):
             time.sleep(15)
             h = heights(block)
             say(f"aging heights {h}")
+            check_aging_validators(block, h)
             if all(x is not None for x in h) and min(h) >= a.blocks:
                 break
             if time.monotonic() > deadline:
