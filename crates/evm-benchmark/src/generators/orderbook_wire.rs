@@ -617,9 +617,10 @@ pub fn encode_dxa3(actions: &[WireAction], compact_log: bool) -> Result<(Bytes, 
 const MAX_TRANSACTION_GAS: u64 = 1 << 24;
 
 /// Gas limit of a compact batch. Its schedule charges far less, but the limit
-/// also buys the exchange work the batch may do, so it follows the rule in the
-/// node's `docs/spec/exchange.md`: 40,000 plus 8,000 per action. Every fill past
-/// the first counts as one more action.
+/// also buys the exchange work the batch may do: 40,000 plus 8,000 per action,
+/// where every fill past the first counts as one more action. That is 8,000 per
+/// order less than the rule in the node's `docs/spec/exchange.md`, because takers
+/// here allow one fill more than they can use.
 fn compact_gas_limit(actions: &[WireAction]) -> u64 {
     let units: u64 = actions
         .iter()
