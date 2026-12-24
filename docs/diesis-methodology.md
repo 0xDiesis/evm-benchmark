@@ -186,8 +186,7 @@ On the shared M2, do not reserve the host: there is no `compute measure begin --
 and development comes first. Before each arm, `ab.py` waits up to 10 minutes for 60 s of
 quiet (1-minute load below 8, no compiler or docker build) and records the outcome in
 `arm-*/host-*.json`. The observer records the host load for every window. Treat arms run on
-a busy host as diagnostic. Set `BENCH_RESULTS_BASE` to keep results off the system disk
-(in this workspace, `/Volumes/Scratch/0xdiesis/reports/evm-benchmark`). Set
+a busy host as diagnostic. Set `BENCH_RESULTS_BASE` to keep results off the system disk. Set
 `BENCH_DIESIS_MAX_FLEETS=2` to honour a shared fleet cap. Before starting any fleet, including
 each arm's restart, `fleet.py` then waits while two or more other Diesis fleets run on the host.
 It counts every user's fleets, one per compose project, matched by image ID. To hand a running
