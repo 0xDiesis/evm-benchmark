@@ -1149,7 +1149,7 @@ class Fleet(unittest.TestCase):
         with mock.patch.object(fleet, "rpc", side_effect=read), self.assertRaisesRegex(SystemExit, "height 21"):
             fleet.aged_checkpoint(dict(rpc=[1, 2, 3, 4]), 20)
 
-    def test_outcome_rule_defaults_to_bls_only_with_its_epoch_zero_artifact(self):
+    def test_outcome_rule_defaults_to_hybrid_and_bls_only_carries_its_epoch_zero_artifact(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             # A checkout before the genesis control gets no rule keys its node would refuse.
@@ -1160,11 +1160,12 @@ class Fleet(unittest.TestCase):
             (repo / "docker" / "epoch" / fleet.BLS_ONLY_EPOCH_ZERO).write_text("0x00\n")
             bls_only = {"DIESIS_DEV_OUTCOME_SIGNATURE_RULE": "bls-only",
                         "DIESIS_EPOCH_ZERO_CALLDATA_FILE": "/etc/diesis/epoch/epoch-zero-4v-bls-only.calldata"}
-            self.assertEqual(fleet.outcome_rule_env(repo, {}), (bls_only, "bls-only"))
-            self.assertEqual(fleet.outcome_rule_env(repo, {"BENCH_DIESIS_OUTCOME_RULE": "hybrid"}),
-                             ({"DIESIS_DEV_OUTCOME_SIGNATURE_RULE": "hybrid"}, "hybrid"))
+            hybrid = {"DIESIS_DEV_OUTCOME_SIGNATURE_RULE": "hybrid"}
+            self.assertEqual(fleet.outcome_rule_env(repo, {}), (hybrid, "hybrid"))
+            self.assertEqual(fleet.outcome_rule_env(repo, {"BENCH_DIESIS_OUTCOME_RULE": "bls-only"}),
+                             (bls_only, "bls-only"))
             # An aged fleet's recorded rule is the default, and an explicit request still wins.
-            self.assertEqual(fleet.outcome_rule_env(repo, {}, "hybrid")[1], "hybrid")
+            self.assertEqual(fleet.outcome_rule_env(repo, {}, "bls-only"), (bls_only, "bls-only"))
             self.assertEqual(fleet.outcome_rule_env(repo, {"BENCH_DIESIS_OUTCOME_RULE": "bls-only"}, "hybrid"),
                              (bls_only, "bls-only"))
             for unknown in ("BLS-only", "bls_only", "true"):
@@ -1403,6 +1404,54 @@ class Judged(unittest.TestCase):
         md = judged.markdown(dict(tag="t", fixture=None, profile="capped", rate=1000, status="measured", image="i",
                                   fixture_height=5100, summary=dict(bad, shared_host=False)))
         self.assertIn("- Validity: **invalid**: 3 of 9 successful takers", md)
+
+    def judged_record(self, **changes):
+        summary = dict(finalized_tps=2000.0, finalized_basis="successful",
+                       submit_to_finalized_s=dict(p50=1.5, p90=2.0, p95=2.5, p99=4.0),
+                       block_interval_ms=dict(p50=500, p90=700, p95=800, p99=1000),
+                       valid=True, invalid_reasons=[], functional_only=False, finalized_agreement=True,
+                       validator_exits={})
+        summary.update(changes.pop("summary", {}))
+        return dict(dict(status="measured", profile="capped", outcome_signature_rule="hybrid", mix="judged",
+                         window_s=600, fixture_height=5001, bench_exit=0, summary=summary), **changes)
+
+    def test_verdict_passes_a_run_exactly_on_every_target(self):
+        verdict = judged.verdict(self.judged_record())
+        self.assertEqual((verdict["passed"], verdict["failures"]), (True, []))
+
+    def test_verdict_fails_each_missed_or_missing_target(self):
+        finality, interval = "submit_to_finalized_s", "block_interval_ms"
+        good = self.judged_record()["summary"]
+        cases = [dict(finalized_tps=value) for value in (1999.9, None, float("nan"))]
+        for metric, field, high in ((finality, "p50", 1.51), (finality, "p95", 2.51), (finality, "p99", 4.01),
+                                    (interval, "p50", 501), (interval, "p99", 1001)):
+            cases += [{metric: dict(good[metric], **{field: value})} for value in (high, None, float("nan"))]
+        for change in cases:
+            with self.subTest(change=change):
+                verdict = judged.verdict(self.judged_record(summary=change))
+                self.assertFalse(verdict["passed"])
+                self.assertEqual(len(verdict["failures"]), 1)
+
+    def test_verdict_fails_a_run_outside_the_judged_conditions(self):
+        for change in (dict(profile="uncapped"), dict(outcome_signature_rule="bls-only"), dict(mix="transfer"),
+                       dict(window_s=599), dict(fixture_height=5000), dict(fixture_height=None), dict(bench_exit=1),
+                       dict(summary=dict(valid=False, invalid_reasons=["drained book"])),
+                       dict(summary=dict(functional_only=True)), dict(summary=dict(finalized_basis="included")),
+                       dict(summary=dict(finalized_agreement=None)),
+                       dict(summary=dict(validator_exits={"node-1": 1})),
+                       dict(status="refused", summary=None), dict(status="failed", summary=None)):
+            with self.subTest(change=change):
+                record = self.judged_record(**{k: v for k, v in change.items() if v is not None or k != "summary"})
+                if change.get("status"):
+                    del record["summary"]
+                self.assertFalse(judged.verdict(record)["passed"])
+
+    def test_markdown_states_the_verdict_with_its_reasons(self):
+        record = dict(tag="t", fixture=None, profile="capped", rate=2000, status="refused", image="i",
+                      fixture_height=5100, refusal=dict(nodes={}, work_admission=None))
+        md = judged.markdown(dict(record, verdict=dict(passed=False, failures=["finalized TPS 1 is below 2000"])))
+        self.assertIn("- Targets: **FAIL**: finalized TPS 1 is below 2000", md)
+        self.assertIn("- Targets: **PASS**", judged.markdown(dict(record, verdict=dict(passed=True, failures=[]))))
 
     def test_judged_fleet_logs_to_file_at_info_and_records_it(self):
         env = judged.fleet_env({"PATH": "/bin", "BENCH_DIESIS_FILE_LOG_FILTER": "debug"}, "t", "capped")

@@ -15,16 +15,18 @@ EVM targets are judged under the **`capped`** profile:
 - interleaved A B B A arms, at least 3 per side;
 - medians and ranges reported.
 
-**Workload:** the judged mix (below), under an explicitly pinned genesis outcome signature rule.
+**Workload:** the judged mix (below), under the hybrid (BLS and ML-DSA-65) outcome signature rule
+that nodes use by default.
 
 **Primary results:**
 - finalized TPS, counting successful receipts only.
 - **submit→finalized** p50/p90/p95/p99. The targets are 1.5 s at p50, 2.5 s at p95, and 4 s at p99.
+- **block interval** p50/p90/p95/p99. The targets are 500 ms at p50 and 1 s at p99.
 - **submit→receipt** p50/p90/p95/p99.
 
 **Secondary:** latest→finalized, then the per-block and resource attribution below.
 
-The first throughput milestone is at least 2,000 successful finalized TPS on the judged mix.
+The throughput target is at least 2,000 successful finalized TPS on the judged mix.
 Use block intervals, follower lag, and phase timings to identify the largest cost and choose
 the next change. Compare it on the same aged workload with matching node settings and host
 conditions.
@@ -48,7 +50,7 @@ compute run --class heavy --where local -- bash bench-targets/chains/diesis/buil
 BENCH_DIESIS_PROFILE=capped make diesis-age TAG=main-5k DIESIS_REPO_DIR=<node-checkout>
 
 # One aged baseline using the pinned genesis outcome rule:
-make diesis-judged TAG=main-5k RATE=2000 OUTCOME=bls-only
+make diesis-judged TAG=main-5k RATE=2000 OUTCOME=hybrid
 
 # A/B of a change against main at the judged profile:
 make ab NAME=<change> AGED=main-5k RATES=2000 \
@@ -58,7 +60,7 @@ make ab NAME=<change> AGED=main-5k RATES=2000 \
 # Save a stopped aged fleet as a fixture, then the judged run on a fresh copy of it
 # (OUTCOME must match the rule the fixture was built with; MIX=judged is the default):
 make diesis-fixture-save TAG=main-5k
-make diesis-judged FIXTURE=<fixture> RATE=2000 OUTCOME=bls-only
+make diesis-judged FIXTURE=<fixture> RATE=2000 OUTCOME=hybrid
 
 # The node's built speed flags all off against all on, A B B A (FIXTURE= or AGED=, or fresh):
 make diesis-speed-flags NAME=<name> FIXTURE=<fixture> RATES=2000
@@ -146,8 +148,18 @@ Setup transactions must all succeed. `judged-mix.json` beside `report.json` reco
 - the seeded book sizes;
 - the setup time.
 
-**Outcome rule.** `judged.py --outcome-rule bls-only|hybrid` is required. A rule that differs
-from the fixture's genesis is refused. The rule is written to `judged.json` and `judged.md`.
+**Verdict.** `judged.json` (`verdict`) and `judged.md` state PASS or FAIL against the targets, with
+every reason for a failure. PASS needs:
+- all of the throughput, submit→finalized and block-interval targets;
+- the `capped` profile, the judged mix, the hybrid rule, a window of at least 600 s and a chain past
+  block 5,000;
+- a valid window that is not functional-only, with validators in agreement and none exited.
+
+A missing measurement fails. The exit code reports only whether the run was measured.
+
+**Outcome rule.** `judged.py --outcome-rule bls-only|hybrid` is required, and only
+hybrid can pass. A rule that differs from the fixture's genesis is refused. The rule is written to
+`judged.json` and `judged.md`.
 
 **Validity.** A judged run is invalid when fewer takers filled two distinct makers than succeeded:
 a taker that matches fewer makers still returns status 1, so success alone would hide a drained book.
@@ -174,8 +186,7 @@ On the shared M2, do not reserve the host: there is no `compute measure begin --
 and development comes first. Before each arm, `ab.py` waits up to 10 minutes for 60 s of
 quiet (1-minute load below 8, no compiler or docker build) and records the outcome in
 `arm-*/host-*.json`. The observer records the host load for every window. Treat arms run on
-a busy host as diagnostic. Set `BENCH_RESULTS_BASE` to keep results off the system disk
-(in this workspace, `/Volumes/Scratch/0xdiesis/reports/evm-benchmark`). Set
+a busy host as diagnostic. Set `BENCH_RESULTS_BASE` to keep results off the system disk. Set
 `BENCH_DIESIS_MAX_FLEETS=2` to honour a shared fleet cap. Before starting any fleet, including
 each arm's restart, `fleet.py` then waits while two or more other Diesis fleets run on the host.
 It counts every user's fleets, one per compose project, matched by image ID. To hand a running
@@ -356,9 +367,8 @@ Fixes made along the way:
   The rendered compose and its provenance (checkout HEAD, image ID, profile, validator
   environment) go to `$BENCH_RESULTS_BASE/fleet/<project>/`. `bench.sh` copies the
   provenance to `fleet-provenance.json` in each run directory.
-- **Outcome signature rule.** Fleets run a BLS-only genesis by default
-  (`BENCH_DIESIS_OUTCOME_RULE=bls-only`). Select `hybrid` to measure a development fleet
-  whose node revision signs Horizon outcomes with both BLS and ML-DSA-65. The fleet sets
+- **Outcome signature rule.** Fleets sign Horizon outcomes with both BLS and ML-DSA-65 by default,
+  as real nodes do. Set `BENCH_DIESIS_OUTCOME_RULE=bls-only` for a comparison fleet. The fleet sets
   `DIESIS_DEV_OUTCOME_SIGNATURE_RULE` on every validator and selects the matching epoch-zero
   artifact for BLS-only. An aged fleet keeps its genesis rule, which is recorded in the run
   provenance. `ab.py` takes `outcome=hybrid|bls-only` per side. Use compatible fixtures for

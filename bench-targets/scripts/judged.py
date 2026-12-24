@@ -2,13 +2,13 @@
 """The judged Diesis run: an aged fixture (past 5,000 blocks) at 2 CPU / 4 GiB per validator,
 one 600 s window at a set offered rate (docs/diesis-methodology.md).
 
-  judged.py --fixture <name> --rate 2000 --outcome-rule bls-only [--mix judged] [--profile capped]
+  judged.py --fixture <name> --rate 2000 --outcome-rule hybrid [--mix judged] [--profile capped]
             [--window 600] [--warmup 60] [--max-load 18]
-  judged.py --tag <aged fleet> --rate 2000 --outcome-rule bls-only ...
+  judged.py --tag <aged fleet> --rate 2000 --outcome-rule hybrid ...
 
---outcome-rule pins the genesis outcome signature rule the run is judged under (fleets default
-BLS-only, the node genesis defaults hybrid); it must match the rule the fixture was built with, or
-the run is refused before the fleet starts. --mix judged (the default) drives the pinned judged
+--outcome-rule pins the genesis outcome signature rule the run is judged under. Hybrid is the node's
+default and the only rule that can pass; bls-only is for comparison. It must match the rule the
+fixture was built with, or the run is refused before the fleet starts. --mix judged (the default) drives the pinned judged
 mixed-EVM workload (crates/evm-benchmark/src/generators/judged_mix.rs); --mix transfer drives plain
 transfers. Finalized TPS counts successful receipts only.
 
@@ -26,10 +26,15 @@ per-container CPU (cores) and peak memory, validator agreement, and host load. A
 1-minute host load exceeded --max-load is marked functional-only. Judged runs run alone: the fleet
 starts only while no other Diesis fleet runs (fleet.py waits), each validator's cpuset is recorded,
 and a window with another Diesis fleet up at its start or end is marked functional-only.
+
+The record ends with a verdict against the targets (TARGETS): PASS needs every target met under the
+judged conditions, and a missing measurement fails. The exit code says only whether the run was
+measured, so a measured run that misses a target still exits 0.
 """
 import argparse
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -134,9 +139,56 @@ def summary(m, max_load):
         functional_only=(load.get("max") or 0) > max_load)
 
 
+# The judged targets: throughput is a floor, every latency and interval a ceiling.
+TARGETS = dict(finalized_tps=2000, submit_to_finalized_s=dict(p50=1.5, p95=2.5, p99=4.0),
+               block_interval_ms=dict(p50=500, p99=1000))
+MIN_WINDOW_S = 600
+AGED_PAST_HEIGHT = 5000
+
+
+def verdict(record):
+    """PASS or FAIL against TARGETS, with every reason for a failure."""
+    failures = []
+
+    def require(condition, reason):
+        if not condition:
+            failures.append(reason)
+
+    def number(value):
+        return isinstance(value, (int, float)) and math.isfinite(value)
+
+    for key, wanted in (("status", "measured"), ("profile", "capped"), ("outcome_signature_rule", "hybrid"),
+                        ("mix", "judged")):
+        require(record.get(key) == wanted, f"{key} is {record.get(key)}, not {wanted}")
+    require((record.get("window_s") or 0) >= MIN_WINDOW_S, f"window is under {MIN_WINDOW_S} s")
+    require((record.get("fixture_height") or 0) > AGED_PAST_HEIGHT, f"chain is not past block {AGED_PAST_HEIGHT}")
+    s = record.get("summary")
+    if s is not None:
+        require(record.get("bench_exit") == 0, f"the benchmark exited {record.get('bench_exit')}")
+        require(s.get("valid"), "the window is invalid: " + "; ".join(s.get("invalid_reasons") or ["no reason recorded"]))
+        require(s.get("functional_only") is False, "the window is functional-only")
+        require(s.get("finalized_basis") == "successful", "finalized TPS does not count successful receipts only")
+        require(s.get("finalized_agreement") is True, "validators do not agree on finalized blocks")
+        require(not s.get("validator_exits"), f"validators exited: {s.get('validator_exits')}")
+        tps, floor = s.get("finalized_tps"), TARGETS["finalized_tps"]
+        require(number(tps) and tps >= floor, f"finalized TPS {tps} is below {floor}")
+        for metric in ("submit_to_finalized_s", "block_interval_ms"):
+            for quantile, ceiling in TARGETS[metric].items():
+                value = (s.get(metric) or {}).get(quantile)
+                require(number(value) and value <= ceiling, f"{metric} {quantile} {value} is not within {ceiling}")
+    return dict(passed=not failures, failures=failures, targets=TARGETS)
+
+
+def verdict_line(record):
+    v = record.get("verdict")
+    if not v:
+        return []
+    return ["- Targets: **PASS**" if v["passed"] else "- Targets: **FAIL**: " + "; ".join(v["failures"])]
+
+
 def markdown(record):
     lines = [f"# Judged run {record.get('fixture') or record['tag']} ({record['profile']}, {record['rate']} TPS offered)", "",
-             f"- Status: **{record['status']}**", f"- Image: {record.get('image')}",
+             f"- Status: **{record['status']}**", *verdict_line(record), f"- Image: {record.get('image')}",
              f"- Outcome signature rule: {record.get('outcome_signature_rule')} (pinned)",
              f"- Mix: {record.get('mix')}",
              f"- Validator file log level: {record.get('file_log_filter')}",
@@ -273,6 +325,7 @@ def main():
             subprocess.run([sys.executable, "-B", str(FLEET), "destroy-aged", "--tag", restored], capture_output=True,
                            text=True)
         record["ended"] = time.time()
+        record["verdict"] = verdict(record)
         (out / "judged.json").write_text(json.dumps(record, indent=2) + "\n")
         (out / "judged.md").write_text(markdown(record))
         print((out / "judged.md").read_text())

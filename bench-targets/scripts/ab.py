@@ -11,7 +11,7 @@ A side is a comma list of:
   env=K=V+K=V               validator overrides (BENCH_DIESIS_ENV)
   test=transfer|evm         load generator mode (bench.sh --test-mode); default transfer
   outcome=hybrid|bls-only   genesis outcome signature rule (BENCH_DIESIS_OUTCOME_RULE); default:
-                            the harness default for the checkout
+                            hybrid, or the rule an aged fleet was built with
   filelog=<filter>          validators' reth file-log filter (BENCH_DIESIS_FILE_LOG_FILTER); default
                             info, the judged level; filelog=debug for diagnostic arms
   name=<short>              label in the summary
