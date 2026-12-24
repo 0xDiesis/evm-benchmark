@@ -234,9 +234,24 @@ fills for rolling replenishment. The default batch of three V2 takers reserves
 bytes at legacy prices. Four takers would exceed the development profile's
 2,048 radix writes. Compare both arms with the same generator revision.
 The transaction covers calldata intrinsic gas plus the greater of the batch
-admission charge and the largest individual matcher's gas bound. The harness probes each group with `eth_call`
+admission charge and the largest individual matcher's gas bound. A compact DXA3
+batch instead declares 40,000 gas plus 8,000 per action and per extra fill. The
+schedule charges less, and the rest buys the exchange work the node allows. The harness probes each group with `eth_call`
 at its declared gas. The stateless cancel probe expects missing targets. All other probes
 must accept every action. Check activation, signed limits, and balances if preflight fails.
+
+Compact DXA3 batches need a fleet with typed exchange storage. Set
+`DIESIS_DEV_TYPED_EXCHANGE=true` in `BENCH_DIESIS_ENV` so that `fleet.py` starts its
+development genesis and limits, which allow 256 actions per signature.
+
+```bash
+for size in 1 16 64 256; do
+  BENCH_DIESIS_ENV=DIESIS_DEV_TYPED_EXCHANGE=true BENCH_WARMUP_SECS=5 \
+    bash bench-targets/scripts/bench.sh --chain diesis --mode sustained \
+    --mix orderbook-batch --orderbook-wire dxa3 --orderbook-batch-size "$size" \
+    --tps $((16000 / size)) --duration 35 --tag "compact-$size"
+done
+```
 
 For a short matched comparison, use `orderbook` for direct SpotBook calls and
 `orderbook-batch-seeded` for V2 batches on the same schedule. Keep the group size and

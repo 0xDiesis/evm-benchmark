@@ -599,6 +599,42 @@ pub fn encode_dxa3(actions: &[WireAction], compact_log: bool) -> Result<(Bytes, 
         0
     };
     let wire = encode_dxa3_wire(actions, DXA3_ATOMICITY_CONTINUE_ON_REJECT, flags)?;
+    let input = abi_wrap_v2(&wire);
+    let gas_limit = if compact_log {
+        compact_gas_limit(actions)
+    } else {
+        batch_gas_limit(&input, actions)
+    };
+    ensure!(
+        gas_limit <= MAX_TRANSACTION_GAS,
+        "DXA3 batch of {} actions needs {gas_limit} gas, more than one transaction may hold",
+        actions.len()
+    );
+    Ok((input, gas_limit))
+}
+
+/// The most gas a Diesis transaction may declare.
+const MAX_TRANSACTION_GAS: u64 = 1 << 24;
+
+/// Gas limit of a compact batch. Its schedule charges far less, but the limit
+/// also buys the exchange work the batch may do, so it follows the rule in the
+/// node's `docs/spec/exchange.md`: 40,000 plus 8,000 per action. Every fill past
+/// the first counts as one more action.
+fn compact_gas_limit(actions: &[WireAction]) -> u64 {
+    let units: u64 = actions
+        .iter()
+        .map(|action| match *action {
+            WireAction::Place { max_fills, .. } | WireAction::CancelReplace { max_fills, .. } => {
+                u64::from(max_fills.max(1))
+            }
+            WireAction::CancelOrderId { .. } | WireAction::CancelClientOrderId { .. } => 1,
+        })
+        .sum();
+    40_000 + 8_000 * units
+}
+
+/// Gas limit of a batch with ordinary receipts: the wide-batch precharge.
+fn batch_gas_limit(input: &[u8], actions: &[WireAction]) -> u64 {
     let mut precharge = 10_000u64;
     let mut matcher_bound = 0u64;
     for &action in actions {
@@ -610,9 +646,7 @@ pub fn encode_dxa3(actions: &[WireAction], compact_log: bool) -> Result<(Bytes, 
         }
         precharge += wire_action_precharge(action);
     }
-    let input = abi_wrap_v2(&wire);
-    let gas_limit = spot_book::intrinsic_gas(&input) + precharge.max(matcher_bound);
-    Ok((input, gas_limit))
+    spot_book::intrinsic_gas(input) + precharge.max(matcher_bound)
 }
 
 /// Encode a batch in the requested wire format (`Dxa2` or `Dxa3`).
@@ -1156,7 +1190,9 @@ mod tests {
         ];
 
         let (calldata, gas) = encode_dxa3(&actions, true).unwrap();
-        assert!(gas > 21_000);
+        // Six actions, one of which may fill twice.
+        assert_eq!(gas, 40_000 + 8_000 * 7);
+        assert!(gas > spot_book::intrinsic_gas(&calldata) + 5_000 + 6 * 900);
         let wire = abi_unwrap_v2(&calldata).expect("ABI unwrap");
         let decoded = decode_dxa3_wire(wire).expect("DXA3 decode");
 
@@ -1227,6 +1263,21 @@ mod tests {
                 expiry: None,
             }
         );
+    }
+
+    #[test]
+    fn a_compact_batch_never_declares_more_gas_than_a_transaction_may_hold() {
+        let cancels = |count: u64| -> Vec<WireAction> {
+            (1..=count)
+                .map(|i| WireAction::CancelOrderId {
+                    market: B256::repeat_byte(1),
+                    order_id: B256::left_padding_from(&i.to_be_bytes()),
+                    compact_order_id: i,
+                })
+                .collect()
+        };
+        assert_eq!(encode_dxa3(&cancels(256), true).unwrap().1, 2_088_000);
+        assert!(encode_dxa3(&cancels(2_093), true).is_err());
     }
 
     #[test]
