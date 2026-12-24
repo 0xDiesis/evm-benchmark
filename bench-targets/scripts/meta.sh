@@ -64,7 +64,7 @@ if '${chain}' == 'diesis':
         'dag_peer_command_channel_capacity': int(env_or('E2E_DAG_PEER_COMMAND_CHANNEL_CAPACITY', '1024')),
         'quic_hedge_rlpx_min_bytes': int(env_first(['E2E_QUIC_HEDGE_RLPX_MIN_BYTES', 'DIESIS_QUIC_HEDGE_RLPX_MIN_BYTES'], '65536')),
         'quic_hedge_rlpx_broadcast_min_bytes': int(env_first(['E2E_QUIC_HEDGE_RLPX_BROADCAST_MIN_BYTES', 'DIESIS_QUIC_HEDGE_RLPX_BROADCAST_MIN_BYTES'], '0')),
-        'parallel_execution':      env_or('E2E_PARALLEL_EXECUTION',    'full'),
+        'parallel_execution':      env_or('E2E_MPT_PARALLEL_EXECUTION', 'false'),
         'fec_enabled':             env_or('E2E_FEC_ENABLED',           'true'),
         'fec_redundancy_ratio':    env_or('E2E_FEC_REDUNDANCY_RATIO',  '0.33'),
         'fec_min_message_size':    int(env_or('E2E_FEC_MIN_MESSAGE_SIZE', '1024')),
