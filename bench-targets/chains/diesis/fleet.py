@@ -21,9 +21,9 @@ Inputs (environment):
   DIESIS_AGED_TAG       reuse the stopped aged fleet <tag> instead of a fresh genesis
   BENCH_DIESIS_FLEET    this user's fresh fleet name (default diesis-bench); concurrent users
                         on one host pick distinct names
-  BENCH_DIESIS_OUTCOME_RULE  genesis outcome signature rule: bls-only (default) or hybrid. The
-                        hybrid rule needs a node revision that signs Horizon outcomes with
-                        ML-DSA. Leave unset for checkouts that predate the rule control
+  BENCH_DIESIS_OUTCOME_RULE  genesis outcome signature rule: hybrid (default, as on a real
+                        node) or bls-only for comparison. An aged fleet keeps the rule it
+                        was built with. Leave unset for checkouts that predate the rule control
   BENCH_DIESIS_MAX_FLEETS  start only while fewer than N other Diesis fleets (any user's, one per
                         compose project) run on this host; otherwise wait, polling every 30 s,
                         up to BENCH_DIESIS_SLOT_WAIT_S seconds (default 7200)
@@ -96,7 +96,7 @@ RESERVED = {"DIESIS_REPO_DIR", "DIESIS_RPC", "DIESIS_WS", "DIESIS_CHAIN_ID", "DI
 # The epoch-zero calldata must be signed for the genesis that matches the outcome rule
 # and executor packing setting.
 OUTCOME_RULES = ("bls-only", "hybrid")
-DEFAULT_OUTCOME_RULE = "bls-only"
+DEFAULT_OUTCOME_RULE = "hybrid"
 BLS_ONLY_EPOCH_ZERO = "epoch-zero-4v-bls-only.calldata"
 BLS_ONLY_PACKING_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing.calldata"
 BLS_ONLY_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing-carry.calldata"
