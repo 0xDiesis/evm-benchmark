@@ -106,7 +106,8 @@ BLS_ONLY_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing-carry.callda
 HYBRID_PACKING_EPOCH_ZERO = "epoch-zero-4v-packing.calldata"
 HYBRID_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-packing-carry.calldata"
 # A typed exchange chain starts only with signed exchange limits. The node checkout ships a
-# development record for chain 19803, signed with the public development key.
+# development record for the typed development chain, signed with the public development key.
+TYPED_EXCHANGE = "DIESIS_DEV_TYPED_EXCHANGE"
 EXCHANGE_LIMITS = "exchange-v2-network-config.json"
 EXCHANGE_LIMITS_SIGNER = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
 OUTCOME_RULE_KEYS = ("DIESIS_DEV_OUTCOME_SIGNATURE_RULE", "DIESIS_EPOCH_ZERO_CALLDATA_FILE")
@@ -271,6 +272,18 @@ def merged_env(profile_values, environ):
     return env
 
 
+def typed_exchange_enabled(env):
+    """Whether the validators start a typed exchange genesis. The node trims the value and takes
+    only `true` or `false`; keep the trimmed value, so that both read the same setting."""
+    value = env.get(TYPED_EXCHANGE)
+    if value is None:
+        return False
+    env[TYPED_EXCHANGE] = value = value.strip()
+    if value not in ("true", "false"):
+        raise SystemExit(f"{TYPED_EXCHANGE} must be true or false, got {value!r}")
+    return value == "true"
+
+
 FILE_LOG_FILTER_FLAG = "--log.file.filter"
 
 
@@ -382,7 +395,7 @@ def render(repo, image_id, tag, profile_name, environ=None, project=DEFAULT_FLEE
     rule_env, rule = outcome_rule_env(repo, environ, outcome_rule,
                                      packing=env.get("DIESIS_DEV_EXECUTOR_PACKING") == "true",
                                      packing_carry=env.get("DIESIS_DEV_EXECUTOR_PACKING_CARRY") == "true",
-                                     typed_exchange=env.get("DIESIS_DEV_TYPED_EXCHANGE") == "true")
+                                     typed_exchange=typed_exchange_enabled(env))
     env.update(rule_env)
     files = ["-f", repo / "docker" / "docker-compose.e2e.yml"]
     signing = repo / "docker" / "docker-compose.mpt-signing.yml"

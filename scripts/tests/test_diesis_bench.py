@@ -1275,6 +1275,33 @@ class FleetPacking(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "carry"):
             fleet.outcome_rule_env(self.repo, {}, packing=True, packing_carry=True, typed_exchange=True)
 
+    def test_typed_exchange_toggle_is_read_as_the_node_reads_it(self):
+        typed = "epoch-zero-4v-bls-only-typed-exchange.calldata"
+        (self.epoch / typed).write_text("0x01\n")
+        limits = self.epoch.parent / "exchange" / "exchange-v2-network-config.json"
+        limits.parent.mkdir()
+        limits.write_text("{}")
+
+        def environment(value, key="DIESIS_DEV_TYPED_EXCHANGE"):
+            environ = {"BENCH_DIESIS_OUTCOME_RULE": "bls-only"}
+            if value is not None:
+                environ["BENCH_DIESIS_ENV"] = f"{key}='{value}'"
+            compose = fleet.render(self.repo, "sha256:abc", "test-tag", "capped", environ=environ)[0]
+            return compose["services"][fleet.NODES[0]]["environment"]
+        for value, artifact, rendered in (("true", typed, "true"), (" true\n", typed, "true"),
+                                          ("\tfalse ", "epoch-zero-4v-bls-only.calldata", "false"),
+                                          (None, "epoch-zero-4v-bls-only.calldata", None)):
+            with self.subTest(value=value):
+                env = environment(value)
+                self.assertEqual(env["DIESIS_EPOCH_ZERO_CALLDATA_FILE"], f"/etc/diesis/epoch/{artifact}")
+                self.assertEqual("DIESIS_EXCHANGE_V2_FIXTURE_PATH" in env, artifact == typed)
+                self.assertEqual(env.get("DIESIS_DEV_TYPED_EXCHANGE"), rendered)
+        self.sh.reset_mock()
+        for value in ("", "True", "1", "yes"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "must be true or false"):
+                environment(value)
+        self.sh.assert_not_called()
+
 
 class AB(unittest.TestCase):
     def test_schedule_interleaves(self):
