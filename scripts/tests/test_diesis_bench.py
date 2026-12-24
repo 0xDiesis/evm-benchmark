@@ -1246,6 +1246,27 @@ class FleetPacking(unittest.TestCase):
         self.assertEqual(rule, "hybrid")
         self.assertEqual(env["DIESIS_EPOCH_ZERO_CALLDATA_FILE"], f"/etc/diesis/epoch/{carry_artifact}")
 
+    def test_typed_exchange_selects_its_genesis_and_limits(self):
+        for packing, artifact in ((False, "epoch-zero-4v-bls-only-typed-exchange.calldata"),
+                                  (True, "epoch-zero-4v-bls-only-packing-typed-exchange.calldata")):
+            with self.assertRaisesRegex(SystemExit, artifact):
+                fleet.outcome_rule_env(self.repo, {}, packing=packing, typed_exchange=True)
+            (self.epoch / artifact).write_text("0x01\n")
+            if not packing:
+                with self.assertRaisesRegex(SystemExit, "exchange-v2-network-config.json"):
+                    fleet.outcome_rule_env(self.repo, {}, typed_exchange=True)
+                limits = self.epoch.parent / "exchange"
+                limits.mkdir()
+                (limits / "exchange-v2-network-config.json").write_text("{}")
+            env, rule = fleet.outcome_rule_env(self.repo, {}, packing=packing, typed_exchange=True)
+            self.assertEqual(rule, "bls-only")
+            self.assertEqual(env["DIESIS_EPOCH_ZERO_CALLDATA_FILE"], f"/etc/diesis/epoch/{artifact}")
+            self.assertEqual(env["DIESIS_EXCHANGE_V2_FIXTURE_PATH"],
+                             "/etc/diesis/exchange/exchange-v2-network-config.json")
+            self.assertEqual(env["DIESIS_EXCHANGE_V2_FIXTURE_SIGNER"], fleet.EXCHANGE_LIMITS_SIGNER)
+        with self.assertRaisesRegex(SystemExit, "bls-only"):
+            fleet.outcome_rule_env(self.repo, {"BENCH_DIESIS_OUTCOME_RULE": "hybrid"}, typed_exchange=True)
+
 
 class AB(unittest.TestCase):
     def test_schedule_interleaves(self):

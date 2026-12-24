@@ -39,7 +39,10 @@ Inputs (environment):
                         other's journal commits on every fsync, which machines of their own do not.
                         A fresh fleet needs empty directories; the caller clears them
   BENCH_DIESIS_ENV      "K=V K=V" validator overrides (win over the profile), for any node flag
-                        DIESIS_DEV_EXECUTOR_PACKING=true requires the BLS-only packing artifact
+                        DIESIS_DEV_EXECUTOR_PACKING=true requires the BLS-only packing artifact.
+                        DIESIS_DEV_TYPED_EXCHANGE=true starts a chain with typed exchange storage and
+                        the compact order-book format; the fleet then selects that genesis's artifact
+                        and the checkout's development exchange limits
   E2E_<NAME>            node-Makefile spellings, applied as DIESIS_<NAME> overrides
   DIESIS_*              ambient values only feed the compose's own ${...} interpolation; they
                         are never injected (workspace tooling exports DIESIS_* names the
@@ -102,6 +105,12 @@ BLS_ONLY_PACKING_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing.calldata"
 BLS_ONLY_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing-carry.calldata"
 HYBRID_PACKING_EPOCH_ZERO = "epoch-zero-4v-packing.calldata"
 HYBRID_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-packing-carry.calldata"
+TYPED_EXCHANGE_EPOCH_ZERO = "epoch-zero-4v-bls-only-typed-exchange.calldata"
+PACKING_TYPED_EXCHANGE_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing-typed-exchange.calldata"
+# A typed exchange chain starts only with signed exchange limits. The node checkout ships a
+# development record for chain 19803, signed with the public development key.
+EXCHANGE_LIMITS = "exchange-v2-network-config.json"
+EXCHANGE_LIMITS_SIGNER = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
 OUTCOME_RULE_KEYS = ("DIESIS_DEV_OUTCOME_SIGNATURE_RULE", "DIESIS_EPOCH_ZERO_CALLDATA_FILE")
 
 
@@ -283,7 +292,8 @@ def file_log_filter_record(value):
     return dict(file_log_filter=value, file_log_filter_source="fleet")
 
 
-def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=False, packing_carry=False):
+def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=False, packing_carry=False,
+                     typed_exchange=False):
     """Validator keys selecting the genesis outcome signature rule, and the rule (None when the
     checkout predates the control). The rule and its epoch-zero artifact always travel together."""
     requested = environ.get("BENCH_DIESIS_OUTCOME_RULE") or None
@@ -292,7 +302,15 @@ def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=Fal
         raise SystemExit(f"BENCH_DIESIS_OUTCOME_RULE must be one of {', '.join(OUTCOME_RULES)}, not {rule!r}")
     epoch = Path(repo) / "docker" / "epoch"
     artifact = BLS_ONLY_EPOCH_ZERO
-    if packing_carry:
+    if typed_exchange:
+        if rule != "bls-only" or packing_carry:
+            raise SystemExit("DIESIS_DEV_TYPED_EXCHANGE=true requires the bls-only outcome rule and no packing carry")
+        artifact = PACKING_TYPED_EXCHANGE_EPOCH_ZERO if packing else TYPED_EXCHANGE_EPOCH_ZERO
+        for needed in (epoch / artifact, Path(repo) / "docker" / "exchange" / EXCHANGE_LIMITS):
+            if not needed.is_file():
+                raise SystemExit(f"DIESIS_DEV_TYPED_EXCHANGE=true requires a Diesis checkout with {needed.name}. "
+                                 f"This checkout is missing {needed}")
+    elif packing_carry:
         if not packing:
             raise SystemExit("DIESIS_DEV_EXECUTOR_PACKING_CARRY=true requires DIESIS_DEV_EXECUTOR_PACKING=true")
         artifact = HYBRID_PACKING_CARRY_EPOCH_ZERO if rule == "hybrid" else BLS_ONLY_PACKING_CARRY_EPOCH_ZERO
@@ -311,6 +329,9 @@ def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=Fal
     env = {"DIESIS_DEV_OUTCOME_SIGNATURE_RULE": rule}
     if rule == "bls-only" or packing or packing_carry:
         env["DIESIS_EPOCH_ZERO_CALLDATA_FILE"] = f"/etc/diesis/epoch/{artifact}"
+    if typed_exchange:
+        env["DIESIS_EXCHANGE_V2_FIXTURE_PATH"] = f"/etc/diesis/exchange/{EXCHANGE_LIMITS}"
+        env["DIESIS_EXCHANGE_V2_FIXTURE_SIGNER"] = EXCHANGE_LIMITS_SIGNER
     return env, rule
 
 
@@ -361,7 +382,8 @@ def render(repo, image_id, tag, profile_name, environ=None, project=DEFAULT_FLEE
         raise SystemExit(f"Select the outcome rule with BENCH_DIESIS_OUTCOME_RULE, not {', '.join(clash)}")
     rule_env, rule = outcome_rule_env(repo, environ, outcome_rule,
                                      packing=env.get("DIESIS_DEV_EXECUTOR_PACKING") == "true",
-                                     packing_carry=env.get("DIESIS_DEV_EXECUTOR_PACKING_CARRY") == "true")
+                                     packing_carry=env.get("DIESIS_DEV_EXECUTOR_PACKING_CARRY") == "true",
+                                     typed_exchange=env.get("DIESIS_DEV_TYPED_EXCHANGE") == "true")
     env.update(rule_env)
     files = ["-f", repo / "docker" / "docker-compose.e2e.yml"]
     signing = repo / "docker" / "docker-compose.mpt-signing.yml"
