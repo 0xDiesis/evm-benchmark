@@ -105,8 +105,6 @@ BLS_ONLY_PACKING_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing.calldata"
 BLS_ONLY_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing-carry.calldata"
 HYBRID_PACKING_EPOCH_ZERO = "epoch-zero-4v-packing.calldata"
 HYBRID_PACKING_CARRY_EPOCH_ZERO = "epoch-zero-4v-packing-carry.calldata"
-TYPED_EXCHANGE_EPOCH_ZERO = "epoch-zero-4v-bls-only-typed-exchange.calldata"
-PACKING_TYPED_EXCHANGE_EPOCH_ZERO = "epoch-zero-4v-bls-only-packing-typed-exchange.calldata"
 # A typed exchange chain starts only with signed exchange limits. The node checkout ships a
 # development record for chain 19803, signed with the public development key.
 EXCHANGE_LIMITS = "exchange-v2-network-config.json"
@@ -303,9 +301,10 @@ def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=Fal
     epoch = Path(repo) / "docker" / "epoch"
     artifact = BLS_ONLY_EPOCH_ZERO
     if typed_exchange:
-        if rule != "bls-only" or packing_carry:
-            raise SystemExit("DIESIS_DEV_TYPED_EXCHANGE=true requires the bls-only outcome rule and no packing carry")
-        artifact = PACKING_TYPED_EXCHANGE_EPOCH_ZERO if packing else TYPED_EXCHANGE_EPOCH_ZERO
+        if packing_carry:
+            raise SystemExit("DIESIS_DEV_TYPED_EXCHANGE=true does not support packing carry")
+        artifact = (f"epoch-zero-4v{'-bls-only' if rule == 'bls-only' else ''}"
+                    f"{'-packing' if packing else ''}-typed-exchange.calldata")
         for needed in (epoch / artifact, Path(repo) / "docker" / "exchange" / EXCHANGE_LIMITS):
             if not needed.is_file():
                 raise SystemExit(f"DIESIS_DEV_TYPED_EXCHANGE=true requires a Diesis checkout with {needed.name}. "
@@ -327,7 +326,7 @@ def outcome_rule_env(repo, environ, default=DEFAULT_OUTCOME_RULE, *, packing=Fal
             raise SystemExit(f"{repo} predates the genesis outcome rule control; unset BENCH_DIESIS_OUTCOME_RULE")
         return {}, None
     env = {"DIESIS_DEV_OUTCOME_SIGNATURE_RULE": rule}
-    if rule == "bls-only" or packing or packing_carry:
+    if rule == "bls-only" or packing or packing_carry or typed_exchange:
         env["DIESIS_EPOCH_ZERO_CALLDATA_FILE"] = f"/etc/diesis/epoch/{artifact}"
     if typed_exchange:
         env["DIESIS_EXCHANGE_V2_FIXTURE_PATH"] = f"/etc/diesis/exchange/{EXCHANGE_LIMITS}"
